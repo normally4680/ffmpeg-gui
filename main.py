@@ -2584,6 +2584,8 @@ class MainWindow(QMainWindow):
         self._closing = False         # 关闭流程中，避免收尾弹窗打断退出
         self._smart_scanned = False   # 智能压缩：当前列表是否已完成 bpp 筛选
         self._smart_vfr = set()       # 这批文件里哪些是 VFR（压缩时保留原始时间戳）
+        self._planned_outputs = {}    # 源文件 -> 本轮实际输出路径（含同名改名结果）
+        self._run_notes = []          # 本轮需要写进日志的命名/覆盖提示
         self.scan_worker = None
         self.log_writer = LogFileWriter()
 
@@ -3313,7 +3315,55 @@ class MainWindow(QMainWindow):
         return tasks
 
     def generate_tasks(self):
-        """生成所有执行任务"""
+        """生成所有执行任务（统一做同名输出去重，并记下实际输出路径）"""
+        tasks = self._build_tasks()
+        if not tasks:
+            return tasks
+        return self._dedupe_outputs(tasks)
+
+    def _dedupe_outputs(self, tasks):
+        """同一批任务里输出路径重复时，插入源扩展名区分，避免 -y 互相覆盖"""
+        self._run_notes = []
+        self._planned_outputs = {}
+
+        def key(path):
+            return os.path.normcase(os.path.normpath(path))
+
+        groups = {}
+        for idx, (_cmd, out) in enumerate(tasks):
+            groups.setdefault(key(out), []).append(idx)
+
+        used = set(groups)          # 已被占用的输出路径（含未改名的）
+        for idxs in groups.values():
+            if len(idxs) < 2:
+                continue
+            for idx in idxs:
+                cmd, out = tasks[idx]
+                src = FFmpegWorker._input_from_cmd(cmd)
+                src_ext = os.path.splitext(src)[1].lstrip(".").lower() or "src"
+                base, ext = os.path.splitext(out)
+                candidate = "{}_{}{}".format(base, src_ext, ext)
+                n = 2
+                while key(candidate) in used:
+                    candidate = "{}_{}({}){}".format(base, src_ext, n, ext)
+                    n += 1
+                used.add(key(candidate))
+                cmd[-1] = candidate
+                tasks[idx] = (cmd, candidate)
+                self._run_notes.append(
+                    "⚠️ {} 与其它文件输出同名，已改名：{}".format(
+                        os.path.basename(src), os.path.basename(candidate)
+                    )
+                )
+
+        for cmd, out in tasks:
+            src = FFmpegWorker._input_from_cmd(cmd)
+            if src:
+                self._planned_outputs[os.path.normpath(src)] = out
+        return tasks
+
+    def _build_tasks(self):
+        """按当前模式生成任务列表"""
         tasks = []
         mode = self.combo_mode.currentText()
         suffix = self.edit_suffix.text().strip()
@@ -3569,6 +3619,29 @@ class MainWindow(QMainWindow):
         if not tasks:
             return
 
+        # 输出文件已存在时先确认：-y 会直接覆盖，不提示容易把上一批成品吃掉
+        existing = [out for _cmd, out in tasks if os.path.exists(out)]
+        if existing:
+            preview = "\n".join("  • " + os.path.basename(p) for p in existing[:6])
+            if len(existing) > 6:
+                preview += "\n  … 另有 {} 个".format(len(existing) - 6)
+            box = QMessageBox(self)
+            box.setWindowTitle("输出文件已存在")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("有 {} 个输出文件已经存在。".format(len(existing)))
+            box.setInformativeText(
+                preview + "\n\n继续处理会覆盖这些文件（原有内容不可恢复）。是否继续？"
+            )
+            btn_overwrite = box.addButton("覆盖并继续", QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec_()
+            if box.clickedButton() is not btn_overwrite:
+                self.log_text.append("已取消：输出文件已存在，未做任何修改。")
+                return
+            self._run_notes.append(
+                "⚠️ 已确认覆盖 {} 个已存在的输出文件。".format(len(existing))
+            )
+
         self.btn_run.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_pause.setText("⏸ 暂停")
@@ -3577,6 +3650,8 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.log_text.clear()
         self.log_text.append(f"准备处理 {len(tasks)} 个文件...\n")
+        for note in self._run_notes:
+            self.log_text.append(note)
         self.log_subtitle_hint()
 
         self.worker = FFmpegWorker(tasks)
@@ -3940,6 +4015,10 @@ class MainWindow(QMainWindow):
 
     def _expected_output_path(self, input_file):
         """按当前模式推算该文件处理后应生成的文件路径（仅用于判断是否已处理）"""
+        planned = self._planned_outputs.get(os.path.normpath(input_file))
+        if planned:
+            return planned
+
         mode = self.combo_mode.currentText()
         suffix = self.edit_suffix.text().strip()
 

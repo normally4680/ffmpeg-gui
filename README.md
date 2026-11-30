@@ -197,6 +197,27 @@ Xbox Game Bar、部分录屏工具输出的是可变帧率（VFR）：画面静�
 
 > 该模式一次只处理选中的单个文件，不会对列表里的其他文件生效。
 
+### 输出文件名与覆盖保护
+
+**容器后缀**按模式决定：
+
+| 模式 | 输出后缀 |
+|---|---|
+| 压缩 / 转码 / 智能压缩 | 统一 `.mp4`（`hvc1` + AAC，兼容苹果与各类播放器） |
+| 截取 / 合并 / 字幕封装 / 修复索引 / 轨道管理 | 沿用源文件后缀 |
+| 音频提取 | `.mka` |
+
+**同名不会互相覆盖**：压缩模式下 `video.mp4` 和 `video.avi` 都会输出成 `video_processed.mp4`，程序会自动插入源扩展名区分：
+
+```
+video_processed_mp4.mp4
+video_processed_avi.mp4
+```
+
+同名且同后缀（如两个目录下都有 `video.mp4`）则追加序号：`video_processed_mp4(2).mp4`。改名结果都会写进日志。
+
+**覆盖已有文件前会确认**：如果目标文件已经存在（例如上一次的成品），开跑前会弹窗列出将要被覆盖的文件，确认后才继续，避免误覆盖。
+
 ### 查看处理结果
 
 批量处理结束后，日志末尾会输出汇总：
@@ -293,7 +314,7 @@ pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui main.py
 
 ### 自动构建与发布
 
-仓库已配置 GitHub Actions：推送形如 `v1.6.2` 的 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并创建对应的 Release。也可以在 Actions 页面手动触发。
+仓库已配置 GitHub Actions：推送形如 `v1.6.3` 的 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并创建对应的 Release。也可以在 Actions 页面手动触发。
 
 ## 🗺️ 路线图
 
