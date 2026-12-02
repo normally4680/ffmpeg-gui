@@ -703,6 +703,31 @@ def normalize_progress_line(line):
     return re.sub(r"=\s+", "=", text)
 
 
+def hms_to_seconds(text):
+    """HH:MM:SS(.mmm) → 秒；格式不对返回 None"""
+    try:
+        parts = str(text).strip().split(":")
+        if len(parts) != 3:
+            return None
+        h, m, s = (float(part) for part in parts)
+        return h * 3600 + m * 60 + s
+    except (TypeError, ValueError):
+        return None
+
+
+def seconds_to_hms(seconds, with_ms=False):
+    """秒 → HH:MM:SS 或 HH:MM:SS.mmm"""
+    if seconds is None:
+        return "--:--:--"
+    seconds = max(float(seconds), 0.0)
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = seconds % 60
+    if with_ms:
+        return "{:02d}:{:02d}:{:06.3f}".format(hours, minutes, secs)
+    return "{:02d}:{:02d}:{:02d}".format(hours, minutes, int(secs))
+
+
 def smart_thresholds(codec_name, encoder_tag=""):
     """返回 (系数, 跳过阈值, 边缘上限)；x265 源再上调一档，避免同参重压"""
     factor = SMART_CODEC_FACTORS.get((codec_name or "").lower(), 1.0)
@@ -934,9 +959,11 @@ class FFmpegWorker(QThread):
     log_signal = pyqtSignal(str)  # 日志输出
     finished_signal = pyqtSignal(list)  # 完成信号，携带每个任务的执行结果
 
-    def __init__(self, tasks):
+    def __init__(self, tasks, output_notes=None):
         super().__init__()
         self.tasks = tasks  # 包含 (cmd, output_file) 的列表
+        # 输出路径 -> 成功后要补打的一行说明（如关键帧对齐信息）
+        self.output_notes = output_notes or {}
         self.process = None
         self.is_paused = False
         self.is_stopped = False
@@ -1158,6 +1185,9 @@ class FFmpegWorker(QThread):
                     record["retried"] = attempt > 1
                     prefix = "✅ 重试后成功" if attempt > 1 else "✅ 成功"
                     self.log_signal.emit(f"{prefix}: {os.path.basename(output_file)}")
+                    note = self.output_notes.get(os.path.normpath(output_file))
+                    if note:
+                        self.log_signal.emit("   🎯 关键帧：" + note)
                     break
 
                 # 失败：一律清理半成品
@@ -1989,6 +2019,98 @@ class SmartScanWorker(QThread):
             return 0.0
 
 
+class KeyframeAlignWorker(QThread):
+    """批量查询关键帧，把截取起点对齐到不超过该时间的前一个关键帧"""
+
+    progress_signal = pyqtSignal(int, int)      # 已完成, 总数
+    finished_signal = pyqtSignal(dict)          # 路径 -> {requested, actual, ok, reason}
+
+    def __init__(self, ffprobe_path, files, request_seconds):
+        super().__init__()
+        self.ffprobe_path = ffprobe_path
+        self.files = files
+        self.request = request_seconds
+        self.is_stopped = False
+        self._proc = None
+
+    def stop_process(self):
+        self.is_stopped = True
+        proc = self._proc
+        if proc:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def run(self):
+        total = len(self.files)
+        results = {}
+        for idx, path in enumerate(self.files):
+            if self.is_stopped:
+                break
+            results[path] = self._align_one(path)
+            self.progress_signal.emit(idx + 1, total)
+        self.finished_signal.emit(results)
+
+    def _align_one(self, path):
+        times, error = self._keyframes(path)
+        if not times:
+            return {
+                "requested": self.request, "actual": None, "ok": False,
+                "reason": error or "没有读到关键帧信息",
+            }
+        limit = self.request + 0.001
+        chosen = None
+        for value in sorted(times):
+            if value <= limit:
+                chosen = value
+            else:
+                break
+        if chosen is None:          # 起点早于第一个关键帧，用第一个
+            chosen = min(times)
+        return {"requested": self.request, "actual": chosen, "ok": True, "reason": ""}
+
+    def _keyframes(self, path):
+        if not self.ffprobe_path:
+            return [], "未找到 ffprobe"
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        try:
+            proc = subprocess.Popen(
+                [self.ffprobe_path, "-v", "error", "-select_streams", "v:0",
+                 "-skip_frame", "nokey", "-show_entries", "frame=pts_time",
+                 "-of", "csv=p=0", path],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="ignore",
+                startupinfo=startupinfo,
+            )
+        except Exception as e:
+            return [], str(e)
+
+        self._proc = proc
+        times = []
+        try:
+            for line in proc.stdout:
+                if self.is_stopped:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
+                text = line.strip().rstrip(",")
+                if not text:
+                    continue
+                try:
+                    times.append(float(text))
+                except ValueError:
+                    continue
+            proc.wait()
+        finally:
+            self._proc = None
+        return times, ""
+
+
 class SmartTrialWorker(QThread):
     """抽样试压：用与正式压缩相同的参数压两段短片，按比例估算全片体积
 
@@ -2053,10 +2175,9 @@ class SmartTrialWorker(QThread):
                     "-ss", "{:.3f}".format(start), "-t", "{:.3f}".format(window),
                     "-i", job["path"],
                     "-an", "-sn", "-dn",
-                    "-c:v", "libx265", "-preset", "medium", "-crf", str(job["crf"]),
-                    "-x265-params", "log-level=error",
-                    "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
                 ]
+                # 试压必须和正式压缩用同一个编码器，否则估算体积会失真
+                cmd.extend(job["video_params"])
                 if job.get("passthrough") and supports_fps_mode(self.ffmpeg_path):
                     # 保留源时间戳，不补帧也不丢帧
                     cmd.extend(["-fps_mode", "passthrough"])
@@ -2193,7 +2314,7 @@ class SmartScanDialog(QDialog):
     ORDER = {"ok": 0, "review": 1, "vfr": 2, "skip": 3, "error": 4}
 
     def __init__(self, results, parent=None, ffmpeg_path=None, ffprobe_path=None,
-                 crf=22, log_sink=None):
+                 crf=22, log_sink=None, video_params=None, encoder_label=None):
         super().__init__(parent)
         self.setWindowTitle("bpp 检测结果")
         self.resize(1000, 560)
@@ -2202,7 +2323,13 @@ class SmartScanDialog(QDialog):
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
         self.crf = crf
+        self._video_params = video_params or [
+            "-c:v", "libx265", "-preset", "medium", "-crf", str(crf),
+            "-x265-params", "log-level=error",
+            "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+        ]
         self._trial = None
+        self.encoder_label = encoder_label or "CPU (libx265)"
         self._log = log_sink or (lambda text: None)
 
         self.results = sorted(
@@ -2463,6 +2590,7 @@ class SmartScanDialog(QDialog):
                 "path": r["path"],
                 "name": r["name"],
                 "crf": self.crf,
+                "video_params": list(self._video_params),
                 # 正式压缩对 VFR 文件保留原始时间戳，试压必须用同样的参数
                 "passthrough": bool(r.get("vfr")),
                 "duration": r["duration"],
@@ -2472,8 +2600,8 @@ class SmartScanDialog(QDialog):
 
         self._set_trial_running(True, len(jobs))
         self._log(
-            "\n🧪 开始试压 {} 个文件（每个 2 段 × {:.0f} 秒，CRF {}）".format(
-                len(jobs), SMART_TRIAL_SECONDS, self.crf
+            "\n🧪 开始试压 {} 个文件（每个 2 段 × {:.0f} 秒，CRF {}，编码器 {}）".format(
+                len(jobs), SMART_TRIAL_SECONDS, self.crf, self.encoder_label
             )
         )
         self._trial = SmartTrialWorker(self.ffmpeg_path, self.ffprobe_path, jobs)
@@ -2573,7 +2701,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("FFmpeg GUI 批量处理工具")
-        self.resize(900, 850)
+        self.resize(1196, 899)
 
         # 检查 FFmpeg 环境
         self.ffmpeg_path = shutil.which("ffmpeg")
@@ -2586,6 +2714,10 @@ class MainWindow(QMainWindow):
         self._smart_vfr = set()       # 这批文件里哪些是 VFR（压缩时保留原始时间戳）
         self._planned_outputs = {}    # 源文件 -> 本轮实际输出路径（含同名改名结果）
         self._run_notes = []          # 本轮需要写进日志的命名/覆盖提示
+        self._kf_align = {}           # 源文件 -> 关键帧对齐结果（按请求时间缓存）
+        self._output_notes = {}       # 输出文件 -> 处理成功后要打印的补充信息
+        self.kf_worker = None
+        self._kf_just_scanned = False
         self.scan_worker = None
         self.log_writer = LogFileWriter()
 
@@ -2665,7 +2797,7 @@ class MainWindow(QMainWindow):
                 "提取视频中的音频 (无编码)",
                 "修复视频索引 (无编码 Remux)",
                 "轨道管理 (删除音轨/字幕轨)",
-                "极简压缩 (H.265, CRF23)",
+                "极简压缩 (H.265)",
                 "智能压缩 (bpp 预筛)",
                 "视频转码为 MP4 (H.264)",
             ]
@@ -2695,6 +2827,15 @@ class MainWindow(QMainWindow):
         self.edit_end.setText("00:00:00")
         self.edit_end.setFixedWidth(110)
         self.edit_end.setFixedHeight(PARAM_H)
+        # 关键帧对齐（仅在无编码截取中显示）
+        self.check_keyframe = QCheckBox("对齐关键帧")
+        self.check_keyframe.setChecked(True)
+        self.check_keyframe.setFixedHeight(PARAM_H)
+        self.check_keyframe.setToolTip(
+            "截取起点自动对齐到不超过该时间的前一个关键帧，避免从中间帧起播导致卡顿。\n"
+            "实际使用的关键帧时间会写进日志，方便分片后重新拼接。"
+        )
+
         # 智能音频控制开关（仅在极简压缩中显示）
         self.check_smart_audio = QCheckBox("智能音频控制 (源>192k则重编码)")
         self.check_smart_audio.setFixedHeight(PARAM_H)
@@ -2732,6 +2873,7 @@ class MainWindow(QMainWindow):
         param_layout.addWidget(self.edit_start)
         param_layout.addWidget(self.check_end)
         param_layout.addWidget(self.edit_end)
+        param_layout.addWidget(self.check_keyframe)
         param_layout.addWidget(self.lbl_sub)
         param_layout.addWidget(self.edit_sub, stretch=1)
         param_layout.addWidget(self.btn_select_sub)
@@ -2948,7 +3090,7 @@ class MainWindow(QMainWindow):
             self.check_start, self.edit_start, self.check_end, self.edit_end,
             self.lbl_sub, self.edit_sub, self.btn_select_sub, 
             self.check_smart_audio, self.lbl_crf, self.spin_crf,
-            self.check_nvenc, self.check_qsv, self.btn_track
+            self.check_nvenc, self.check_qsv, self.btn_track, self.check_keyframe
         ]:
             w.hide()
 
@@ -2957,6 +3099,7 @@ class MainWindow(QMainWindow):
             self.edit_start.show()
             self.check_end.show()
             self.edit_end.show()
+            self.check_keyframe.show()
         elif "字幕封装" in mode:
             self.lbl_sub.show()
             self.edit_sub.show()
@@ -2970,10 +3113,11 @@ class MainWindow(QMainWindow):
             self.check_nvenc.show()
             self.check_qsv.show()
         elif "智能压缩" in mode:
-            # 智能压缩固定 CPU 软编，不显示显卡选项；CRF 默认 22
             self.check_smart_audio.show()
             self.lbl_crf.show()
             self.spin_crf.show()
+            self.check_nvenc.show()
+            self.check_qsv.show()
             if self.spin_crf.value() == 23:
                 self.spin_crf.setValue(22)
         elif "视频转码" in mode:
@@ -3266,6 +3410,114 @@ class MainWindow(QMainWindow):
 
         return [(cmd, output_file)]
 
+    # ---------- 关键帧对齐 ----------
+    def _kf_request(self):
+        """需要对齐时返回截取起点（秒），否则 None"""
+        if "无编码截取" not in self.combo_mode.currentText():
+            return None
+        if not (self.check_keyframe.isChecked() and self.check_start.isChecked()):
+            return None
+        text = self.edit_start.text().strip()
+        if not text or "_" in text:
+            return None
+        return hms_to_seconds(text)
+
+    def _kf_pending(self, request):
+        """还没查过（或请求时间变了）的文件"""
+        pending = []
+        for i in range(self.file_list.count()):
+            path = self.file_list.item(i).text()
+            info = self._kf_align.get(os.path.normpath(path))
+            if not info or abs(info.get("requested", -1) - request) > 0.0005:
+                pending.append(path)
+        return pending
+
+    def _start_keyframe_scan(self, files, request):
+        self._set_list_busy(True)
+        self.btn_run.setEnabled(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress_bar.setRange(0, max(len(files), 1))
+        self.progress_bar.setValue(0)
+        self.log_text.append("\n🎯 正在查询关键帧：{} 个文件…".format(len(files)))
+
+        worker = KeyframeAlignWorker(self.ffprobe_path, files, request)
+        worker.progress_signal.connect(self._on_keyframe_progress)
+        worker.finished_signal.connect(self._on_keyframe_scan_finished)
+        self.kf_worker = worker
+        self.worker = worker        # 复用暂停/停止/关闭确认
+        worker.start()
+
+    def _on_keyframe_progress(self, done, total):
+        self.progress_bar.setRange(0, max(total, 1))
+        self.progress_bar.setValue(done)
+
+    def _on_keyframe_scan_finished(self, results):
+        stopped = bool(self.kf_worker and self.kf_worker.is_stopped)
+        self._set_list_busy(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        self.btn_run.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+
+        for path, info in results.items():
+            self._kf_align[os.path.normpath(path)] = info
+            name = os.path.basename(path)
+            if info.get("ok"):
+                ahead = max(info["requested"] - info["actual"], 0.0)
+                self.log_text.append(
+                    "   • {}：{} → {}（对齐关键帧，提前 {:.2f} 秒）".format(
+                        name, seconds_to_hms(info["requested"]),
+                        seconds_to_hms(info["actual"], with_ms=True), ahead,
+                    )
+                )
+            else:
+                self.log_text.append(
+                    "   • {}：{}，按原始时间截取".format(
+                        name, info.get("reason") or "无法对齐"
+                    )
+                )
+
+        if stopped:
+            self.log_text.append("⏹ 关键帧查询已停止，任务未开始。")
+            return
+        # 查完自动继续生成任务并开跑；保留这段查询日志，不要被清屏冲掉
+        self._kf_just_scanned = True
+        self.start_processing()
+
+    def _hevc_video_params(self, crf_val):
+        """H.265 编码参数：优先用户勾选的硬件编码器，否则 CPU x265
+
+        极简压缩与智能压缩共用，保证两条路径的参数完全一致。
+        """
+        if self.check_nvenc.isChecked():
+            # NVENC 用 cq + vbr，必须加 -b:v 0 解除码率上限
+            return [
+                "-c:v", "hevc_nvenc", "-preset", "p4",
+                "-rc", "vbr", "-cq", str(crf_val), "-b:v", "0",
+                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            ]
+        if self.check_qsv.isChecked():
+            return [
+                "-c:v", "hevc_qsv", "-preset", "medium",
+                "-global_quality", str(crf_val), "-b:v", "0",
+                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+            ]
+        return [
+            "-c:v", "libx265", "-preset", "medium", "-crf", str(crf_val),
+            "-x265-params", "log-level=error",
+            "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+        ]
+
+    def _encoder_label(self):
+        """当前实际使用的编码器名称，写日志用"""
+        if self.check_nvenc.isChecked():
+            return "Nvidia NVENC (hevc_nvenc)"
+        if self.check_qsv.isChecked():
+            return "Intel QSV (hevc_qsv)"
+        return "CPU (libx265)"
+
     def _reset_smart_state(self):
         """列表或处理模式变化后，bpp 筛选结果与 VFR 名单都作废"""
         self._smart_scanned = False
@@ -3294,12 +3546,8 @@ class MainWindow(QMainWindow):
             output_file = os.path.normpath(
                 os.path.join(out_dir, f"{base_name}{suffix}.mp4")
             )
-            cmd = [
-                self.ffmpeg_path, "-y", "-i", input_file,
-                "-c:v", "libx265", "-preset", "medium", "-crf", crf_val,
-                "-x265-params", "log-level=error",
-                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-            ]
+            cmd = [self.ffmpeg_path, "-y", "-i", input_file]
+            cmd.extend(self._hevc_video_params(crf_val))
             # VFR 源：保留原始时间戳，不补帧也不丢帧（只改编码，不动时间轴）
             # 只读启动时缓存的结果，这里绝不能现起子进程，否则界面会卡住
             if (os.path.normpath(input_file) in self._smart_vfr
@@ -3316,6 +3564,7 @@ class MainWindow(QMainWindow):
 
     def generate_tasks(self):
         """生成所有执行任务（统一做同名输出去重，并记下实际输出路径）"""
+        self._output_notes = {}
         tasks = self._build_tasks()
         if not tasks:
             return tasks
@@ -3348,7 +3597,10 @@ class MainWindow(QMainWindow):
                     candidate = "{}_{}({}){}".format(base, src_ext, n, ext)
                     n += 1
                 used.add(key(candidate))
+                note = self._output_notes.pop(os.path.normpath(out), None)
                 cmd[-1] = candidate
+                if note:
+                    self._output_notes[os.path.normpath(candidate)] = note
                 tasks[idx] = (cmd, candidate)
                 self._run_notes.append(
                     "⚠️ {} 与其它文件输出同名，已改名：{}".format(
@@ -3445,18 +3697,41 @@ class MainWindow(QMainWindow):
             cmd = [self.ffmpeg_path, "-y"]
 
             if "无编码截取" in mode:
-                # -i 必须在 -ss/-to 前面
-                cmd = [self.ffmpeg_path, "-y", "-i", input_file]
+                start_text = self.edit_start.text().strip()
+                end_text = self.edit_end.text().strip()
+                start_s = hms_to_seconds(start_text) if (
+                    self.check_start.isChecked() and start_text and "_" not in start_text
+                ) else None
+                end_s = hms_to_seconds(end_text) if (
+                    self.check_end.isChecked() and end_text and "_" not in end_text
+                ) else None
 
-                if self.check_start.isChecked():
-                    st = self.edit_start.text().strip()
-                    if st and "_" not in st:   # 排除 inputMask 未填完整的情况
-                        cmd.extend(["-ss", st])
+                info = self._kf_align.get(os.path.normpath(input_file)) if start_s is not None else None
+                aligned = info["actual"] if (info and info.get("ok")) else None
 
-                if self.check_end.isChecked():
-                    et = self.edit_end.text().strip()
-                    if et and "_" not in et:
-                        cmd.extend(["-to", et])
+                if aligned is None:
+                    # 没有对齐结果：沿用输出定位（-i 必须在 -ss 前）
+                    cmd = [self.ffmpeg_path, "-y", "-i", input_file]
+                    if start_s is not None:
+                        cmd.extend(["-ss", start_text])
+                    if end_s is not None:
+                        cmd.extend(["-to", end_text])
+                else:
+                    # 已对齐：用输入定位，-ss 放在 -i 前，从关键帧起播
+                    cmd = [self.ffmpeg_path, "-y",
+                           "-ss", "{:.3f}".format(aligned), "-i", input_file]
+                    if end_s is not None:
+                        duration = end_s - aligned
+                        if duration <= 0.05:      # 起止填反或几乎相等时兜底
+                            duration = max(start_s - aligned, 0.5)
+                        cmd.extend(["-t", "{:.3f}".format(duration)])
+                    self._output_notes[os.path.normpath(output_file)] = (
+                        "请求 {} → 使用 {}（提前 {:.2f} 秒）".format(
+                            seconds_to_hms(start_s),
+                            seconds_to_hms(aligned, with_ms=True),
+                            max(start_s - aligned, 0.0),
+                        )
+                    )
 
                 cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", output_file])
 
@@ -3519,28 +3794,8 @@ class MainWindow(QMainWindow):
             elif "极简压缩" in mode:
                 cmd.extend(["-i", input_file])
                 
-                # 视频编码器与参数映射
-                if self.check_nvenc.isChecked():
-                    # N卡 H.265: 使用 cq、vbr，并且必须加 -b:v 0 解除码率上限
-                    cmd.extend([
-                        "-c:v", "hevc_nvenc", "-preset", "p4", 
-                        "-rc", "vbr", "-cq", crf_val, "-b:v", "0", 
-                        "-pix_fmt", "yuv420p", "-tag:v", "hvc1"
-                    ])
-                elif self.check_qsv.isChecked():
-                    # Intel 核显 H.265: 使用 global_quality，同样需要 -b:v 0
-                    cmd.extend([
-                        "-c:v", "hevc_qsv", "-preset", "medium", 
-                        "-global_quality", crf_val, "-b:v", "0", 
-                        "-pix_fmt", "yuv420p", "-tag:v", "hvc1"
-                    ])
-                else:
-                    # CPU 纯软编: 加上 x265-params 防止底层日志刷屏
-                    cmd.extend([
-                        "-c:v", "libx265", "-preset", "medium", "-crf", crf_val,
-                        "-x265-params", "log-level=error",
-                        "-pix_fmt", "yuv420p", "-tag:v", "hvc1"
-                    ])
+                # 视频编码器与参数（与智能压缩共用同一套）
+                cmd.extend(self._hevc_video_params(crf_val))
                 
                 # 智能音频控制
                 if self.check_smart_audio.isChecked():
@@ -3610,6 +3865,17 @@ class MainWindow(QMainWindow):
             self.edit_suffix.selectAll()
             return
 
+        # 无编码截取 + 对齐关键帧：先把起点对齐到前一个关键帧再生成任务
+        kf_request = self._kf_request()
+        if kf_request is not None:
+            if self.kf_worker is not None and self.kf_worker.isRunning():
+                self.log_text.append("🎯 关键帧查询正在进行中，请稍候…")
+                return
+            pending = self._kf_pending(kf_request)
+            if pending:
+                self._start_keyframe_scan(pending, kf_request)
+                return
+
         # 智能压缩：第一次点击先做 bpp 检测，筛选完成后再次点击才真正压缩
         if "智能压缩" in self.combo_mode.currentText() and not self._smart_scanned:
             self.start_smart_scan()
@@ -3648,13 +3914,17 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         
         self.progress_bar.setValue(0)
-        self.log_text.clear()
+        if self._kf_just_scanned:
+            self._kf_just_scanned = False      # 关键帧查询刚跑过，保留那段日志
+            self.log_text.append("")
+        else:
+            self.log_text.clear()
         self.log_text.append(f"准备处理 {len(tasks)} 个文件...\n")
         for note in self._run_notes:
             self.log_text.append(note)
         self.log_subtitle_hint()
 
-        self.worker = FFmpegWorker(tasks)
+        self.worker = FFmpegWorker(tasks, self._output_notes)
         self.worker.progress_signal.connect(self.update_progress)
         self.worker.log_signal.connect(self.append_log)
         self.worker.finished_signal.connect(self.processing_finished)
@@ -3720,6 +3990,8 @@ class MainWindow(QMainWindow):
             ffprobe_path=self.ffprobe_path,
             crf=self.spin_crf.value(),
             log_sink=self.append_log,
+            video_params=self._hevc_video_params(self.spin_crf.value()),
+            encoder_label=self._encoder_label(),
         )
         if dlg.exec_() != QDialog.Accepted:
             self.log_text.append("已取消筛选，列表保持不变。")
@@ -3889,6 +4161,17 @@ class MainWindow(QMainWindow):
             self.log_text.append("\n已中止：")
             for r in stopped_items:
                 self.log_text.append(f"  • {os.path.basename(r['output'])}")
+
+        # 关键帧对齐明细：把视频剪成多段再拼接时，需要这些实际切点
+        kf_lines = []
+        for r in ok_items:
+            note = self._output_notes.get(os.path.normpath(r.get("output", "")))
+            if note:
+                kf_lines.append("  • {}：🎯 {}".format(os.path.basename(r["output"]), note))
+        if kf_lines:
+            self.log_text.append("\n🎯 关键帧对齐明细：")
+            for line in kf_lines:
+                self.log_text.append(line)
 
         if failed:
             self.log_text.append("\n⚠️ 批量处理结束（存在失败的任务，详见上方清单）。")
