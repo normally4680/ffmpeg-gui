@@ -35,8 +35,9 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
 )
 from string import Template
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QPoint
-from PyQt5.QtGui import QIcon, QColor, QPainter, QPixmap, QPen, QPolygon, QTextCursor
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QPoint, QRegularExpression
+from PyQt5.QtGui import (QIcon, QColor, QPainter, QPixmap, QPen, QPolygon,
+                         QTextCursor, QRegularExpressionValidator)
 
 # 增加这个函数，用于寻找打包后的资源文件
 def resource_path(relative_path):
@@ -703,23 +704,31 @@ def normalize_progress_line(line):
     return re.sub(r"=\s+", "=", text)
 
 
+TIME_INPUT_RE = r"^(\d{1,3}):([0-5]?\d):([0-5]?\d(?:\.\d{1,3})?)$"
+
+
 def hms_to_seconds(text):
-    """HH:MM:SS(.mmm) → 秒；格式不对返回 None"""
+    """HH:MM:SS(.mmm) 或 MM:SS(.mmm) → 秒；格式不对返回 None"""
     try:
         parts = str(text).strip().split(":")
-        if len(parts) != 3:
-            return None
-        h, m, s = (float(part) for part in parts)
-        return h * 3600 + m * 60 + s
+        if len(parts) == 2:
+            m, s = (float(part) for part in parts)
+            return m * 60 + s
+        if len(parts) == 3:
+            h, m, s = (float(part) for part in parts)
+            return h * 3600 + m * 60 + s
+        return None
     except (TypeError, ValueError):
         return None
 
 
-def seconds_to_hms(seconds, with_ms=False):
-    """秒 → HH:MM:SS 或 HH:MM:SS.mmm"""
+def seconds_to_hms(seconds, with_ms=None):
+    """秒 → HH:MM:SS 或 HH:MM:SS.mmm；with_ms=None 时按是否有小数位自动判断"""
     if seconds is None:
         return "--:--:--"
     seconds = max(float(seconds), 0.0)
+    if with_ms is None:
+        with_ms = abs(seconds - round(seconds)) > 0.0005
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = seconds % 60
@@ -2816,16 +2825,18 @@ class MainWindow(QMainWindow):
         self.check_start = QCheckBox("从")
         self.check_start.setFixedHeight(PARAM_H)
         self.edit_start = QLineEdit()
-        self.edit_start.setInputMask("00:00:00;_")
-        self.edit_start.setText("00:00:00")
-        self.edit_start.setFixedWidth(110)
+        self.edit_start.setPlaceholderText("00:00:00.000")
+        self.edit_start.setText("00:00:00.000")
+        self._apply_time_validator(self.edit_start)
+        self.edit_start.setFixedWidth(132)
         self.edit_start.setFixedHeight(PARAM_H)
         self.check_end = QCheckBox("到")
         self.check_end.setFixedHeight(PARAM_H)
         self.edit_end = QLineEdit()
-        self.edit_end.setInputMask("00:00:00;_")
-        self.edit_end.setText("00:00:00")
-        self.edit_end.setFixedWidth(110)
+        self.edit_end.setPlaceholderText("00:00:00.000")
+        self.edit_end.setText("00:00:00.000")
+        self._apply_time_validator(self.edit_end)
+        self.edit_end.setFixedWidth(132)
         self.edit_end.setFixedHeight(PARAM_H)
         # 关键帧对齐（仅在无编码截取中显示）
         self.check_keyframe = QCheckBox("对齐关键帧")
@@ -3410,6 +3421,26 @@ class MainWindow(QMainWindow):
 
         return [(cmd, output_file)]
 
+    # ---------- 时间输入 ----------
+    def _apply_time_validator(self, edit):
+        """时间框允许 HH:MM:SS 或 HH:MM:SS.mmm，方便直接粘关键帧时间"""
+        edit.setValidator(
+            QRegularExpressionValidator(QRegularExpression(TIME_INPUT_RE), edit)
+        )
+        edit.setToolTip(
+            "格式 HH:MM:SS 或 HH:MM:SS.mmm（毫秒可选）\n"
+            "例如 00:01:30 或 00:01:27.000；日志里的关键帧时间可直接复制粘贴"
+        )
+        edit.editingFinished.connect(lambda: self._normalize_time_edit(edit))
+
+    @staticmethod
+    def _normalize_time_edit(edit):
+        """失焦时把输入整理成统一格式：有毫秒保留，没有就不补"""
+        seconds = hms_to_seconds(edit.text())
+        if seconds is None:
+            return
+        edit.setText(seconds_to_hms(seconds, with_ms="." in edit.text()))
+
     # ---------- 关键帧对齐 ----------
     def _kf_request(self):
         """需要对齐时返回截取起点（秒），否则 None"""
@@ -3420,7 +3451,10 @@ class MainWindow(QMainWindow):
         text = self.edit_start.text().strip()
         if not text or "_" in text:
             return None
-        return hms_to_seconds(text)
+        seconds = hms_to_seconds(text)
+        if seconds is None or seconds <= 0:
+            return None      # 起点为 0 时本身就是关键帧，不必查询
+        return seconds
 
     def _kf_pending(self, request):
         """还没查过（或请求时间变了）的文件"""
@@ -3699,12 +3733,8 @@ class MainWindow(QMainWindow):
             if "无编码截取" in mode:
                 start_text = self.edit_start.text().strip()
                 end_text = self.edit_end.text().strip()
-                start_s = hms_to_seconds(start_text) if (
-                    self.check_start.isChecked() and start_text and "_" not in start_text
-                ) else None
-                end_s = hms_to_seconds(end_text) if (
-                    self.check_end.isChecked() and end_text and "_" not in end_text
-                ) else None
+                start_s = hms_to_seconds(start_text) if self.check_start.isChecked() else None
+                end_s = hms_to_seconds(end_text) if self.check_end.isChecked() else None
 
                 info = self._kf_align.get(os.path.normpath(input_file)) if start_s is not None else None
                 aligned = info["actual"] if (info and info.get("ok")) else None
@@ -3713,9 +3743,9 @@ class MainWindow(QMainWindow):
                     # 没有对齐结果：沿用输出定位（-i 必须在 -ss 前）
                     cmd = [self.ffmpeg_path, "-y", "-i", input_file]
                     if start_s is not None:
-                        cmd.extend(["-ss", start_text])
+                        cmd.extend(["-ss", "{:.3f}".format(start_s)])
                     if end_s is not None:
-                        cmd.extend(["-to", end_text])
+                        cmd.extend(["-to", "{:.3f}".format(end_s)])
                 else:
                     # 已对齐：用输入定位，-ss 放在 -i 前，从关键帧起播
                     cmd = [self.ffmpeg_path, "-y",
