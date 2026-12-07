@@ -854,6 +854,7 @@ def describe_return_code(code):
 # 崩溃自动重试：仅针对进程级崩溃，普通报错重试也没有意义
 CRASH_RETRY_TIMES = 1
 CRASH_RETRY_DELAY = 3.0
+TASK_INTERVAL = 0.2      # 任务之间的间隔（秒）：给系统一点时间回收句柄 / 显存，避免连续拉起进程时偶发崩溃
 
 
 def is_crash_code(code):
@@ -1140,6 +1141,12 @@ class FFmpegWorker(QThread):
         for idx, (cmd, output_file) in enumerate(self.tasks):
             if self.is_stopped:
                 break
+
+            # 上一个进程刚退出就立刻拉起下一个时，句柄/显存可能还没回收完，
+            # 留一点间隔更稳；等待期间点「停止」可以立刻退出
+            if idx > 0 and TASK_INTERVAL > 0:
+                if not self._wait_interruptible(TASK_INTERVAL):
+                    break
 
             self.log_signal.emit(f"\n[{idx+1}/{total}] 开始处理: {os.path.basename(output_file)}")
 
