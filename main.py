@@ -737,6 +737,30 @@ def seconds_to_hms(seconds, with_ms=None):
     return "{:02d}:{:02d}:{:02d}".format(hours, minutes, int(secs))
 
 
+def reveal_in_explorer(path):
+    """在资源管理器里打开所在目录并选中该文件；失败时退回只打开目录"""
+    path = os.path.normpath(path)
+    if not path:
+        return False
+    try:
+        # explorer 对 /select, 的解析比较特殊，用整串命令最稳
+        subprocess.Popen(
+            'explorer /select,"{}"'.format(path),
+            creationflags=0x08000000,   # CREATE_NO_WINDOW，避免闪黑框
+        )
+        return True
+    except Exception:
+        pass
+    folder = os.path.dirname(path)
+    if folder and os.path.isdir(folder):
+        try:
+            os.startfile(folder)
+            return True
+        except Exception:
+            pass
+    return False
+
+
 def smart_thresholds(codec_name, encoder_tag=""):
     """返回 (系数, 跳过阈值, 边缘上限)；x265 源再上调一档，避免同参重压"""
     factor = SMART_CODEC_FACTORS.get((codec_name or "").lower(), 1.0)
@@ -4360,26 +4384,8 @@ class MainWindow(QMainWindow):
             return ""
         return os.path.normpath(os.path.join(out_dir, f"{base_name}{suffix}{ext}"))
 
-    def _is_task_finished(self, expected_path):
-        """该文件是否已经跑过（成功、失败、正在处理都算有明确去向）"""
-        if not expected_path:
-            return False
-
-        if os.path.exists(expected_path):
-            return True
-
-        worker = getattr(self, "worker", None)
-        if worker is not None:
-            current = getattr(worker, "current_output", "")
-            if current and os.path.normpath(current) == expected_path:
-                return True
-            for r in getattr(worker, "results", []) or []:
-                if os.path.normpath(r.get("output", "")) == expected_path:
-                    return True
-        return False
-
     def open_output_folder(self):
-        """打开输出文件夹：优先按列表中选中的文件定位"""
+        """定位文件：处理过的打开输出目录并选中成品，没处理过的选中源文件"""
         if self.file_list.count() == 0:
             QMessageBox.warning(self, "提示", "列表中没有文件，请先添加媒体文件。")
             return
@@ -4391,30 +4397,29 @@ class MainWindow(QMainWindow):
             target = current.text() if current in selected else selected[0].text()
 
         if target:
-            out_dir = self._output_dir_for(target)
-            if not out_dir or not os.path.isdir(out_dir):
-                QMessageBox.warning(self, "提示", "输出目录不存在，请检查输出设置。")
+            expected = self._expected_output_path(target)
+
+            # 1) 有成品：打开输出目录并选中它
+            if expected and os.path.isfile(expected):
+                reveal_in_explorer(expected)
                 return
 
-            expected = self._expected_output_path(target)
-            if not self._is_task_finished(expected):
-                box = QMessageBox(self)
-                box.setWindowTitle("尚未处理")
-                box.setIcon(QMessageBox.Question)
-                box.setText(f"「{os.path.basename(target)}」还没有处理结果。")
-                box.setInformativeText(
-                    f"是否打开它将要输出的目录？\n{out_dir}"
-                )
-                btn_yes = box.addButton("确认", QMessageBox.AcceptRole)
-                box.addButton("取消", QMessageBox.RejectRole)
-                box.exec_()
-                if box.clickedButton() is not btn_yes:
-                    return
+            # 2) 还没处理（或成品已删）：定位到源文件本身
+            if os.path.isfile(target):
+                reveal_in_explorer(target)
+                return
 
-            os.startfile(out_dir)
+            # 3) 源文件和成品都找不到才报错
+            QMessageBox.warning(
+                self, "文件不存在",
+                "源文件和输出文件都不在原位置了。\n\n"
+                f"源文件：{target}\n"
+                f"输出文件：{expected or '（尚未生成）'}\n\n"
+                "可能已被移动、重命名或删除。",
+            )
             return
 
-        # 没有选中项时退回"当前输出位置"
+        # 没有选中项时退回"当前输出位置"，只打开目录
         if not self.check_same_dir.isChecked():
             out_dir = self.edit_out_dir.text().strip()
         else:
