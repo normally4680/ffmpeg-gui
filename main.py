@@ -2357,8 +2357,8 @@ class SmartScanDialog(QDialog):
                  crf=22, log_sink=None, video_params=None, encoder_label=None):
         super().__init__(parent)
         self.setWindowTitle("bpp 检测结果")
-        self.resize(1000, 560)
-        self.setMinimumSize(860, 460)
+        self.resize(1190, 640)
+        self.setMinimumSize(1160, 500)
 
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
@@ -2412,13 +2412,15 @@ class SmartScanDialog(QDialog):
         self.table.setWordWrap(True)
         # 表格只用于勾选，不需要焦点框（否则单元格会套一圈虚线）
         self.table.setFocusPolicy(Qt.NoFocus)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        # 说明列固定宽度，避免拉伸后随窗口变化
+        self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setColumnWidth(0, 52)
-        self.table.setColumnWidth(1, 330)
-        self.table.setColumnWidth(2, 190)
-        self.table.setColumnWidth(3, 95)
-        self.table.setColumnWidth(4, 70)
-        self.table.setColumnWidth(5, 70)
+        self.table.setColumnWidth(1, 360)     # 文件名 + 目录（两行显示）
+        self.table.setColumnWidth(2, 250)     # 编码 · 分辨率 · 帧率 · VFR
+        self.table.setColumnWidth(3, 110)     # 视频码率
+        self.table.setColumnWidth(4, 78)      # bpp
+        self.table.setColumnWidth(5, 88)      # 判定
+        self.table.setColumnWidth(6, 220)     # 说明
 
         for row, r in enumerate(self.results):
             self._add_row(row, r)
@@ -2523,14 +2525,16 @@ class SmartScanDialog(QDialog):
 
         rate = "{:.2f} Mbps".format(r["bitrate"] / 1e6) if r["bitrate"] else "—"
         rate_item = QTableWidgetItem(rate)
+        rate_item.setTextAlignment(Qt.AlignCenter)
         rate_item.setToolTip("码率来源：" + (r["bitrate_source"] or "未知"))
         self.table.setItem(row, 3, rate_item)
 
         bpp_item = QTableWidgetItem("{:.4f}".format(r["bpp"]) if r["ok"] else "—")
-        bpp_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bpp_item.setTextAlignment(Qt.AlignCenter)
         self.table.setItem(row, 4, bpp_item)
 
         verdict = QTableWidgetItem(self.VERDICT_TEXT[r["verdict"]])
+        verdict.setTextAlignment(Qt.AlignCenter)
         verdict.setForeground(QColor(self.VERDICT_COLOR[r["verdict"]]))
         verdict.setToolTip(self._tip_for(r, note))
         self.table.setItem(row, 5, verdict)
@@ -2562,15 +2566,16 @@ class SmartScanDialog(QDialog):
             self.table.setRowHidden(row, wanted is not None and r["verdict"] != wanted)
 
     def _set_all(self, checked):
+        """只处理当前筛选下可见的行，隐藏的不动"""
         for row, r in enumerate(self.results):
-            if not r["ok"]:
+            if not r["ok"] or self.table.isRowHidden(row):
                 continue
             self.check_boxes[row].setChecked(checked)
         self._update_count()
 
     def _set_suggest(self):
         for row, r in enumerate(self.results):
-            if not r["ok"]:
+            if not r["ok"] or self.table.isRowHidden(row):
                 continue
             self.check_boxes[row].setChecked(r["verdict"] == "ok")
         self._update_count()
@@ -2587,7 +2592,14 @@ class SmartScanDialog(QDialog):
 
     def _update_count(self, *_):
         n = len(self.selected_results())
-        self.lbl_count.setText("已选 {} 个".format(n))
+        hidden = sum(
+            1 for row, r in enumerate(self.results)
+            if r["ok"] and self.check_boxes[row].isChecked() and self.table.isRowHidden(row)
+        )
+        text = "已选 {} 个".format(n)
+        if hidden:
+            text += "（含 {} 个被筛选隐藏）".format(hidden)
+        self.lbl_count.setText(text)
         self.btn_add.setEnabled(n > 0 and not self._trial_running())
         self._update_trial_button()
 
