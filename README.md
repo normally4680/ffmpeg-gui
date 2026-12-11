@@ -407,7 +407,7 @@ pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui main.py
 
 ### 自动构建与发布
 
-仓库已配置 GitHub Actions：推送形如 `v1.7.4` 的 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并创建对应的 Release。也可以在 Actions 页面手动触发。
+仓库已配置 GitHub Actions：推送形如 `v1.8.0` 的 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并创建对应的 Release。也可以在 Actions 页面手动触发。
 
 ## 🗺️ 路线图
 
