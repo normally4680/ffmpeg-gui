@@ -33,6 +33,8 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
+    QMenu,
+    QSystemTrayIcon,
 )
 from string import Template
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QPoint, QRegularExpression
@@ -767,6 +769,221 @@ def smart_thresholds(codec_name, encoder_tag=""):
     if "x265" in (encoder_tag or "").lower():
         factor *= 1.15
     return factor, SMART_BPP_SKIP * factor, SMART_BPP_REVIEW * factor
+
+
+# ==========================================
+# HDR 判定与编码参数
+# ==========================================
+HDR_TRANSFERS = ("smpte2084", "arib-std-b67")
+HDR_TRANSFER_LABEL = {
+    "smpte2084": "HDR10 (PQ)",
+    "arib-std-b67": "HLG",
+}
+
+
+def pix_fmt_depth(pix_fmt):
+    """从像素格式推断位深，认不出来的按 8bit 处理"""
+    name = (pix_fmt or "").lower()
+    if name.startswith("p010"):
+        return 10
+    if name.startswith("p016"):
+        return 16
+    m = re.search(r"(10|12|16)(?:le|be)?$", name)
+    if m:
+        return int(m.group(1))
+    return 8
+
+
+def _side_num(value):
+    """ffprobe 的 side_data 数值可能是 "34000/50000"，取分子即可
+
+    x265 的 master-display 色坐标以 1/50000 为单位、亮度以 1/10000 为单位，
+    与 ffprobe 输出的分母一致，所以分子可以直接拿来用。
+    """
+    text = str(value or "0")
+    if "/" in text:
+        text = text.split("/", 1)[0]
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_hdr(stream):
+    """从 ffprobe 的一条视频流字典判断动态范围，并抽出 HDR 静态元数据
+
+    判定条件：PQ / HLG 传输特性，或 bt2020 且位深 ≥10（应对元数据缺失的导出文件）。
+    标了 bt2020 却只有 8bit 的一律按 SDR，误判成 HDR 只会让体积变大，不会毁画面。
+    """
+    stream = stream or {}
+    pix_fmt = stream.get("pix_fmt") or ""
+    transfer = (stream.get("color_transfer") or "").lower()
+    primaries = (stream.get("color_primaries") or "").lower()
+    depth = pix_fmt_depth(pix_fmt)
+
+    info = {
+        "hdr": False,
+        "label": "SDR",
+        "transfer": "",
+        "primaries": "",
+        "depth": depth,
+        "pix_fmt": pix_fmt,
+        "master_display": "",
+        "max_cll": None,
+        "max_fall": None,
+    }
+
+    if not (transfer in HDR_TRANSFERS or (primaries == "bt2020" and depth >= 10)):
+        return info
+
+    info["hdr"] = True
+    info["label"] = HDR_TRANSFER_LABEL.get(transfer, "HDR")
+    # 传输特性缺失时按 PQ 兜底，至少让色彩标记自洽
+    info["transfer"] = transfer if transfer in HDR_TRANSFERS else "smpte2084"
+    info["primaries"] = "bt2020"
+
+    master = {}
+    for side in stream.get("side_data_list") or []:
+        kind = side.get("side_data_type") or ""
+        if "Mastering display" in kind:
+            master = side
+        elif "Content light level" in kind:
+            info["max_cll"] = _side_num(side.get("max_content"))
+            info["max_fall"] = _side_num(side.get("max_average"))
+
+    if master:
+        coords = [
+            _side_num(master.get(k)) for k in (
+                "green_x", "green_y", "blue_x", "blue_y",
+                "red_x", "red_y", "white_point_x", "white_point_y",
+                "max_luminance", "min_luminance",
+            )
+        ]
+        if coords[8] > 0:      # 没有峰值亮度等于没有这条元数据
+            info["master_display"] = (
+                "G({},{})B({},{})R({},{})WP({},{})L({},{})".format(*coords)
+            )
+    return info
+
+
+def _probe_frame_side_data(ffprobe_path, path):
+    """读首帧的 side_data
+
+    MP4 里的 mastering display / content light level 只存在于帧级 SEI，
+    流级别的 side_data_list 是空的（MKV 才有 Colour element）。所以要解码一帧补读。
+    """
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    try:
+        out = subprocess.run(
+            [ffprobe_path, "-v", "error",
+             "-select_streams", "v:0",
+             "-read_intervals", "%+#1",
+             "-show_frames",
+             "-print_format", "json", path],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="ignore",
+            timeout=20, startupinfo=startupinfo,
+        ).stdout
+        data = json.loads(out or "{}")
+    except Exception:
+        return []
+    for frame in data.get("frames") or []:
+        if frame.get("side_data_list"):
+            return frame["side_data_list"]
+    return []
+
+
+def probe_hdr(ffprobe_path, path):
+    """起一次 ffprobe 读第一条视频流，拿动态范围信息
+
+    只有重编码模式才需要调用；无编码模式全程 -c copy，元数据原样带走。
+    """
+    empty = parse_hdr({})
+    if not ffprobe_path:
+        return empty
+
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    try:
+        out = subprocess.run(
+            [ffprobe_path, "-v", "error",
+             "-select_streams", "v:0",
+             "-print_format", "json",
+             "-show_streams", path],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="ignore",
+            timeout=20, startupinfo=startupinfo,
+        ).stdout
+        data = json.loads(out or "{}")
+    except Exception:
+        return empty
+
+    for stream in data.get("streams") or []:
+        if stream.get("codec_type") != "video":
+            continue
+        info = parse_hdr(stream)
+        # 判定是 HDR 却没有静态元数据：大概率是 MP4，去首帧 SEI 里补
+        if info["hdr"] and not info["master_display"]:
+            extra = _probe_frame_side_data(ffprobe_path, path)
+            if extra:
+                merged = dict(stream)
+                merged["side_data_list"] = extra
+                info = parse_hdr(merged)
+        return info
+    return empty
+
+
+def build_hevc_params(crf, hdr=None, hw="cpu", apple_tag=True):
+    """H.265 编码参数：按动态范围决定位深与色彩标记
+
+    hw: "cpu" / "nvenc" / "qsv"
+    apple_tag: 输出 MP4 时写 hvc1；hvc1 是 MP4 的标记，封进 MKV 没有意义
+    """
+    hdr = hdr or {}
+    is_hdr = bool(hdr.get("hdr"))
+    crf = str(crf)
+
+    if hw == "nvenc":
+        # NVENC 用 cq + vbr，必须加 -b:v 0 解除码率上限
+        params = ["-c:v", "hevc_nvenc", "-preset", "p4",
+                  "-rc", "vbr", "-cq", crf, "-b:v", "0"]
+    elif hw == "qsv":
+        params = ["-c:v", "hevc_qsv", "-preset", "medium",
+                  "-global_quality", crf, "-b:v", "0"]
+    else:
+        x265 = ["log-level=error"]
+        if is_hdr:
+            # 光靠 ffmpeg 的 -color_primaries 写不进 H.265 的 VUI（实测输出仍是
+            # unknown，播放器会按 SDR 渲染成灰蒙），必须在 x265 参数里显式声明。
+            # master-display / max-cll 同样是 x265 私有参数，硬编分支传不进去。
+            x265 += [
+                "hdr-opt=1", "repeat-headers=1",
+                "colorprim=bt2020", "colormatrix=bt2020nc",
+                "transfer=" + (hdr.get("transfer") or "smpte2084"),
+            ]
+            if hdr.get("master_display"):
+                x265.append("master-display=" + hdr["master_display"])
+            if hdr.get("max_cll"):
+                x265.append("max-cll={},{}".format(
+                    hdr.get("max_cll") or 0, hdr.get("max_fall") or 0))
+        params = ["-c:v", "libx265", "-preset", "medium", "-crf", crf,
+                  "-x265-params", ":".join(x265)]
+
+    if is_hdr:
+        # 硬编的 10bit 输入格式是 p010le，CPU 走 yuv420p10le
+        pix = "p010le" if hw in ("nvenc", "qsv") else "yuv420p10le"
+        params += ["-pix_fmt", pix, "-profile:v", "main10",
+                   "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
+                   "-color_trc", hdr.get("transfer") or "smpte2084"]
+    else:
+        params += ["-pix_fmt", "yuv420p"]
+
+    if apple_tag:
+        params += ["-tag:v", "hvc1"]
+    return params
 
 
 # ---- VFR（可变帧率）判定与试压 ----
@@ -1926,6 +2143,7 @@ class SmartScanWorker(QThread):
             "skip": SMART_BPP_SKIP,
             "review": SMART_BPP_REVIEW,
             "verdict": "error",
+            "hdr": parse_hdr({}),
         }
 
         if not self.ffprobe_path:
@@ -2010,6 +2228,7 @@ class SmartScanWorker(QThread):
             "audio_bitrate": audio_rate,
             "bitrate": vbitrate,
             "bitrate_source": source,
+            "hdr": parse_hdr(video),
         })
 
         if width <= 0 or height <= 0:
@@ -2149,6 +2368,59 @@ class KeyframeAlignWorker(QThread):
         finally:
             self._proc = None
         return times, ""
+
+
+class HDRScanWorker(QThread):
+    """重编码前读动态范围
+
+    HDR 与 SDR 的位深、色彩标记、x265 参数都不同，一批文件里可能混着两种，
+    所以必须逐文件判断，不能整批套一套参数。
+    """
+
+    progress_signal = pyqtSignal(int, int)      # 已完成, 总数
+    finished_signal = pyqtSignal(dict)          # normpath -> hdr 信息
+    log_signal = pyqtSignal(str)                # 逐文件判定结果
+
+    def __init__(self, ffprobe_path, files):
+        super().__init__()
+        self.ffprobe_path = ffprobe_path
+        self.files = files
+        self.is_stopped = False
+        self.is_paused = False
+
+    def pause_process(self):
+        self.is_paused = True
+
+    def resume_process(self):
+        self.is_paused = False
+
+    def stop_process(self):
+        self.is_stopped = True
+        self.is_paused = False
+
+    def run(self):
+        total = len(self.files)
+        results = {}
+        for idx, path in enumerate(self.files):
+            while self.is_paused and not self.is_stopped:
+                time.sleep(0.1)
+            if self.is_stopped:
+                break
+            info = probe_hdr(self.ffprobe_path, path)
+            results[os.path.normpath(path)] = info
+            self.log_signal.emit(self._fmt(path, info))
+            self.progress_signal.emit(idx + 1, total)
+        self.finished_signal.emit(results)
+
+    @staticmethod
+    def _fmt(path, info):
+        name = os.path.basename(path)
+        if info.get("hdr"):
+            tag = "（含亮度元数据）" if info.get("master_display") else ""
+            return "  • {}：{}（源 {}bit）→ 10bit{}".format(
+                name, info.get("label", "HDR"), info.get("depth", 10), tag
+            )
+        return "  • {}：SDR（源 {}bit）".format(name, info.get("depth", 8))
 
 
 class SmartTrialWorker(QThread):
@@ -2354,7 +2626,8 @@ class SmartScanDialog(QDialog):
     ORDER = {"ok": 0, "review": 1, "vfr": 2, "skip": 3, "error": 4}
 
     def __init__(self, results, parent=None, ffmpeg_path=None, ffprobe_path=None,
-                 crf=22, log_sink=None, video_params=None, encoder_label=None):
+                 crf=22, log_sink=None, video_params=None, encoder_label=None,
+                 params_factory=None):
         super().__init__(parent)
         self.setWindowTitle("bpp 检测结果")
         self.resize(1190, 640)
@@ -2371,6 +2644,8 @@ class SmartScanDialog(QDialog):
         self._trial = None
         self.encoder_label = encoder_label or "CPU (libx265)"
         self._log = log_sink or (lambda text: None)
+        # 试压必须用与正式压缩一致的参数；HDR 文件位深不同，按文件现算
+        self._params_factory = params_factory
 
         self.results = sorted(
             results, key=lambda r: (self.ORDER[r["verdict"]], -r["bpp"])
@@ -2510,6 +2785,8 @@ class SmartScanDialog(QDialog):
             )
             if r.get("vfr"):
                 tech += " · VFR"
+            if (r.get("hdr") or {}).get("hdr"):
+                tech += " · HDR"
             if r["verdict"] == "review":
                 note = "阈值区间 {:.3f}–{:.3f}，可手动勾选".format(r["skip"], r["review"])
             elif r["verdict"] == "vfr":
@@ -2521,6 +2798,9 @@ class SmartScanDialog(QDialog):
         else:
             tech = "—"
             note = r["reason"]
+        hdr_info = r.get("hdr") or {}
+        if hdr_info.get("hdr"):
+            note = "{} 10bit · {}".format(hdr_info.get("label", "HDR"), note)
         self.table.setItem(row, 2, QTableWidgetItem(tech))
 
         rate = "{:.2f} Mbps".format(r["bitrate"] / 1e6) if r["bitrate"] else "—"
@@ -2642,7 +2922,9 @@ class SmartScanDialog(QDialog):
                 "path": r["path"],
                 "name": r["name"],
                 "crf": self.crf,
-                "video_params": list(self._video_params),
+                "video_params": (self._params_factory(r.get("hdr") or {})
+                                 if self._params_factory
+                                 else list(self._video_params)),
                 # 正式压缩对 VFR 文件保留原始时间戳，试压必须用同样的参数
                 "passthrough": bool(r.get("vfr")),
                 "duration": r["duration"],
@@ -2762,18 +3044,25 @@ class MainWindow(QMainWindow):
         self._duration_token = 0
         self._track_plan = None       # 轨道管理：当前文件的保留方案
         self._closing = False         # 关闭流程中，避免收尾弹窗打断退出
+        self._quit_requested = False  # 托盘「退出」才真正结束进程，其它关闭一律最小化
+        self._system_shutdown = False # 系统关机 / 注销，放行退出，不做拦截
         self._smart_scanned = False   # 智能压缩：当前列表是否已完成 bpp 筛选
         self._smart_vfr = set()       # 这批文件里哪些是 VFR（压缩时保留原始时间戳）
         self._planned_outputs = {}    # 源文件 -> 本轮实际输出路径（含同名改名结果）
         self._run_notes = []          # 本轮需要写进日志的命名/覆盖提示
         self._kf_align = {}           # 源文件 -> 关键帧对齐结果（按请求时间缓存）
         self._output_notes = {}       # 输出文件 -> 处理成功后要打印的补充信息
+        self._hdr_info = {}           # 源文件 -> 动态范围信息（重编码前逐文件探测）
+        self._hdr_hw_files = []       # 本轮 HDR 且硬编的文件（跑完在日志里提示一次）
         self.kf_worker = None
+        self.hdr_worker = None
         self._kf_just_scanned = False
+        self._hdr_just_scanned = False
         self.scan_worker = None
         self.log_writer = LogFileWriter()
 
         self.init_ui()
+        self._init_tray()
         self.log_text.append("=" * 28 + " 启动 FFmpeg GUI " + "=" * 28)
         self.check_env()
         # 环境日志之后再检测硬件，保证启动日志顺序清晰
@@ -2851,7 +3140,7 @@ class MainWindow(QMainWindow):
                 "轨道管理 (删除音轨/字幕轨)",
                 "极简压缩 (H.265)",
                 "智能压缩 (bpp 预筛)",
-                "视频转码为 MP4 (H.264)",
+                "视频旋转 / 镜像 (转码)",
             ]
         )
         self.combo_mode.setFixedHeight(PARAM_H)
@@ -2894,6 +3183,28 @@ class MainWindow(QMainWindow):
         self.check_smart_audio = QCheckBox("智能音频控制 (源>192k则重编码)")
         self.check_smart_audio.setFixedHeight(PARAM_H)
 
+        # 视频旋转 / 镜像（仅在旋转模式显示）
+        self.lbl_rotate = QLabel("旋转:")
+        self.lbl_rotate.setFixedHeight(PARAM_H)
+        self.combo_rotate = QComboBox()
+        self.combo_rotate.addItems(
+            ["不旋转", "向左 90°", "向右 90°", "旋转 180°"]
+        )
+        self.combo_rotate.setFixedHeight(PARAM_H)
+        self.combo_rotate.setToolTip(
+            "按你在播放器里看到的画面来转：\n"
+            "· 画面躺倒、需要逆时针摆正 → 向左 90°\n"
+            "· 画面躺倒、需要顺时针摆正 → 向右 90°\n"
+            "· 画面整个倒过来 → 旋转 180°\n"
+            "角度作用于原始画面（程序会关掉 ffmpeg 的自动旋转），所见即所得。"
+        )
+        self.check_hflip = QCheckBox("水平镜像")
+        self.check_hflip.setFixedHeight(PARAM_H)
+        self.check_hflip.setToolTip("左右翻转，画面里的文字会变成镜像")
+        self.check_vflip = QCheckBox("垂直镜像")
+        self.check_vflip.setFixedHeight(PARAM_H)
+        self.check_vflip.setToolTip("上下翻转，配合「不旋转」可修正倒装的摄像头画面")
+
         # --- 新增：CRF 质量输入框 ---
         self.lbl_crf = QLabel("CRF:")
         self.lbl_crf.setFixedHeight(PARAM_H)
@@ -2932,6 +3243,10 @@ class MainWindow(QMainWindow):
         param_layout.addWidget(self.edit_sub, stretch=1)
         param_layout.addWidget(self.btn_select_sub)
         param_layout.addWidget(self.check_smart_audio)
+        param_layout.addWidget(self.lbl_rotate)
+        param_layout.addWidget(self.combo_rotate)
+        param_layout.addWidget(self.check_hflip)
+        param_layout.addWidget(self.check_vflip)
         param_layout.addWidget(self.lbl_crf)
         param_layout.addWidget(self.spin_crf)
         param_layout.addWidget(self.check_nvenc)
@@ -3055,6 +3370,69 @@ class MainWindow(QMainWindow):
         # 初始更新参数显示
         self.update_mode_params(0)
 
+    def _init_tray(self):
+        """托盘图标：关闭窗口只是最小化到托盘，右键「退出」才真正结束进程
+
+        任务完成后的提示优先走这里的系统气泡（Win10 以上按通知样式呈现），
+        比模态弹窗更适合「挂机跑完后回来看一眼」的场景。
+        """
+        icon = QIcon(resource_path("app.ico"))
+        self.setWindowIcon(icon)
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("FFmpeg GUI 批量处理工具")
+
+        menu = QMenu(self)
+        menu.addAction("显示主窗口").triggered.connect(self._show_window)
+        menu.addAction("打开输出文件夹").triggered.connect(self.open_output_folder)
+        menu.addSeparator()
+        menu.addAction("退出").triggered.connect(self._quit_from_tray)
+        self.tray.setContextMenu(menu)
+
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._show_window)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+        else:
+            self.tray = None
+
+        # 系统关机 / 注销时放行，避免「关闭即最小化」把系统卡在关机界面
+        app = QApplication.instance()
+        if app is not None:
+            app.commitDataRequest.connect(self._on_session_ending)
+
+    def _on_session_ending(self, manager):
+        self._system_shutdown = True
+        self._quit_requested = True
+
+    def _show_window(self):
+        """从托盘恢复窗口（最小化状态下也要能拉回前台）"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_window()
+
+    def _quit_from_tray(self):
+        """托盘菜单的「退出」：走真正的关闭流程（处理中会二次确认）"""
+        self._quit_requested = True
+        self.close()
+
+    def _notify(self, title, body, level=None, msecs=8000):
+        """弹一条系统托盘气泡；托盘不可用时返回 False，由调用方回退到弹窗"""
+        if self.tray is None or not self.tray.isVisible():
+            return False
+        if not QSystemTrayIcon.supportsMessages():
+            return False
+        self.tray.showMessage(
+            title, body, level or QSystemTrayIcon.Information, msecs
+        )
+        return True
+
     def check_env(self):
         """检查 FFmpeg 环境"""
         if not self.ffmpeg_path:
@@ -3070,7 +3448,7 @@ class MainWindow(QMainWindow):
                     "⚠️ 未检测到 ffprobe：媒体信息、时长读取、冗余度扫描将不可用。"
                 )
             self.log_text.append(
-                "提示：无编码模式（截取、封装、提取）速度极快；转码模式较慢。\n"
+                "提示：无编码模式（截取、封装、提取）速度极快；压缩与旋转需要重编码，较慢。\n"
             )
             self.log_text.append(
                 "提示：可以直接把媒体文件/文件夹拖入列表，把字幕文件拖入字幕框。\n"
@@ -3144,7 +3522,8 @@ class MainWindow(QMainWindow):
             self.check_start, self.edit_start, self.check_end, self.edit_end,
             self.lbl_sub, self.edit_sub, self.btn_select_sub, 
             self.check_smart_audio, self.lbl_crf, self.spin_crf,
-            self.check_nvenc, self.check_qsv, self.btn_track, self.check_keyframe
+            self.check_nvenc, self.check_qsv, self.btn_track, self.check_keyframe,
+            self.lbl_rotate, self.combo_rotate, self.check_hflip, self.check_vflip,
         ]:
             w.hide()
 
@@ -3174,11 +3553,18 @@ class MainWindow(QMainWindow):
             self.check_qsv.show()
             if self.spin_crf.value() == 23:
                 self.spin_crf.setValue(22)
-        elif "视频转码" in mode:
+        elif "旋转" in mode:
+            self.lbl_rotate.show()
+            self.combo_rotate.show()
+            self.check_hflip.show()
+            self.check_vflip.show()
             self.lbl_crf.show()
             self.spin_crf.show()
             self.check_nvenc.show()
             self.check_qsv.show()
+            # 旋转是修复性重编码，不希望二次损失太大，默认 CRF 22
+            if self.spin_crf.value() == 23:
+                self.spin_crf.setValue(22)
 
     def _update_track_button_state(self):
         """轨道管理按钮：只在该模式下显示，且列表里只选中一个文件时才可点击"""
@@ -3563,29 +3949,127 @@ class MainWindow(QMainWindow):
         self._kf_just_scanned = True
         self.start_processing()
 
-    def _hevc_video_params(self, crf_val):
-        """H.265 编码参数：优先用户勾选的硬件编码器，否则 CPU x265
+    def _needs_hdr_scan(self):
+        """只有重编码模式才需要探动态范围；-c copy 的元数据原样带走，不用管"""
+        mode = self.combo_mode.currentText()
+        return "压缩" in mode or "旋转" in mode
 
-        极简压缩与智能压缩共用，保证两条路径的参数完全一致。
+    def _start_hdr_scan(self, files):
+        """重编码前探一遍动态范围
+
+        HDR 与 SDR 的位深、色彩标记、x265 参数都不同，一批文件里可能混着两种，
+        所以逐文件判断，不能整批套一套参数。
         """
+        self._set_list_busy(True)
+        self.btn_run.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.btn_pause.setText("⏸ 暂停")
+        self.btn_stop.setEnabled(True)
+        self.progress_bar.setRange(0, len(files))
+        self.progress_bar.setValue(0)
+        self.log_text.append(f"\n🎨 检测动态范围：{len(files)} 个文件…")
+
+        self.hdr_worker = HDRScanWorker(self.ffprobe_path, files)
+        self.hdr_worker.progress_signal.connect(self._on_hdr_scan_progress)
+        self.hdr_worker.finished_signal.connect(self._on_hdr_scan_finished)
+        self.hdr_worker.log_signal.connect(self.append_log)
+        self.worker = self.hdr_worker      # 复用暂停 / 停止 / 关闭确认
+        self.hdr_worker.start()
+
+    def _on_hdr_scan_progress(self, done, total):
+        self.progress_bar.setValue(done)
+
+    def _on_hdr_scan_finished(self, results):
+        self._set_list_busy(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("⏸ 暂停")
+        self.btn_stop.setEnabled(False)
+        self.btn_run.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+
+        stopped = self.hdr_worker is not None and self.hdr_worker.is_stopped
+        self._hdr_info.update(results)
+        if stopped:
+            self.log_text.append("⏹ 动态范围检测已停止，任务未开始。")
+            return
+
+        hdr_count = sum(1 for v in results.values() if v.get("hdr"))
+        if hdr_count:
+            self.log_text.append(
+                "🎨 检测完成：{} 个 HDR、{} 个 SDR，输出位深按各自结果处理".format(
+                    hdr_count, len(results) - hdr_count)
+            )
+        else:
+            self.log_text.append("🎨 检测完成：全部为 SDR，按常规 8bit 输出")
+
+        # 探完自动继续生成任务并开跑；保留这段探测日志，不要被清屏冲掉
+        self._hdr_just_scanned = True
+        self.start_processing()
+
+    def _hw_kind(self):
+        """当前选择的硬件编码器，没勾任何一项就是 CPU"""
         if self.check_nvenc.isChecked():
-            # NVENC 用 cq + vbr，必须加 -b:v 0 解除码率上限
-            return [
-                "-c:v", "hevc_nvenc", "-preset", "p4",
-                "-rc", "vbr", "-cq", str(crf_val), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-            ]
+            return "nvenc"
         if self.check_qsv.isChecked():
-            return [
-                "-c:v", "hevc_qsv", "-preset", "medium",
-                "-global_quality", str(crf_val), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-            ]
-        return [
-            "-c:v", "libx265", "-preset", "medium", "-crf", str(crf_val),
-            "-x265-params", "log-level=error",
-            "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-        ]
+            return "qsv"
+        return "cpu"
+
+    def _hdr_of(self, path):
+        """取某个文件的动态范围信息，没探测过就按 SDR 处理"""
+        return self._hdr_info.get(os.path.normpath(path)) or parse_hdr({})
+
+    def _note_hdr_hw(self, path, hdr):
+        """HDR 源配硬编时记一笔，跑起前在日志里统一提示
+
+        master-display / max-cll 是 x265 私有参数，NVENC / QSV 分支传不进去：
+        颜色能保留，亮度映射信息会缺，所以只提示、不拦截。
+        """
+        if not hdr.get("hdr") or self._hw_kind() == "cpu":
+            return
+        name = os.path.basename(path)
+        if name not in self._hdr_hw_files:
+            self._hdr_hw_files.append(name)
+
+    def _hevc_video_params(self, crf_val, hdr=None, apple_tag=True):
+        """H.265 编码参数：极简压缩、智能压缩、旋转三条路径共用
+
+        hdr 决定位深与色彩标记；apple_tag 只在输出 MP4 时为 True。
+        """
+        return build_hevc_params(crf_val, hdr, self._hw_kind(), apple_tag)
+
+    def _rotate_filters(self):
+        """旋转 / 镜像的滤镜链：先转，再翻转，最后把宽高强制成偶数
+
+        scale 那一项是给 x265 兜底的：旋转会交换宽高，源任意一边是奇数时
+        编码器会直接报 "width not divisible by 2"。尺寸本来就是偶数时它不做缩放。
+        """
+        filters = []
+        choice = self.combo_rotate.currentIndex()
+        if choice == 1:
+            filters.append("transpose=2")                    # 向左 90°（逆时针）
+        elif choice == 2:
+            filters.append("transpose=1")                    # 向右 90°（顺时针）
+        elif choice == 3:
+            filters.append("transpose=2,transpose=2")        # 180°
+        if self.check_hflip.isChecked():
+            filters.append("hflip")
+        if self.check_vflip.isChecked():
+            filters.append("vflip")
+        filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        return filters
+
+    @staticmethod
+    def _containers_for_rotate(src_ext):
+        """旋转模式的输出容器：跟随源，保证字幕能原样复制
+
+        MP4 装不进 ass / PGS，但 MP4 源里能存在的字幕本来就是 MP4 容得下的格式，
+        所以 -c:s copy 不会失败；MKV 源则什么字幕都能装。
+        """
+        ext = (src_ext or "").lower()
+        if ext in (".mp4", ".m4v", ".mov"):
+            return ext
+        return ".mkv"
 
     def _encoder_label(self):
         """当前实际使用的编码器名称，写日志用"""
@@ -3623,8 +4107,10 @@ class MainWindow(QMainWindow):
             output_file = os.path.normpath(
                 os.path.join(out_dir, f"{base_name}{suffix}.mp4")
             )
+            hdr = self._hdr_of(input_file)
+            self._note_hdr_hw(input_file, hdr)
             cmd = [self.ffmpeg_path, "-y", "-i", input_file]
-            cmd.extend(self._hevc_video_params(crf_val))
+            cmd.extend(self._hevc_video_params(crf_val, hdr))
             # VFR 源：保留原始时间戳，不补帧也不丢帧（只改编码，不动时间轴）
             # 只读启动时缓存的结果，这里绝不能现起子进程，否则界面会卡住
             if (os.path.normpath(input_file) in self._smart_vfr
@@ -3642,6 +4128,7 @@ class MainWindow(QMainWindow):
     def generate_tasks(self):
         """生成所有执行任务（统一做同名输出去重，并记下实际输出路径）"""
         self._output_notes = {}
+        self._hdr_hw_files = []
         tasks = self._build_tasks()
         if not tasks:
             return tasks
@@ -3763,8 +4250,11 @@ class MainWindow(QMainWindow):
             # 确定输出文件名
             if "提取" in mode:
                 out_name = f"{base_name}{suffix}.mka"  # 提取音频，默认使用 .mka
-            elif "转码" in mode or "压缩" in mode:
-                out_name = f"{base_name}{suffix}.mp4"  # 转码和压缩统一输出 mp4
+            elif "旋转" in mode:
+                # 容器跟随源：MKV 能装任何字幕，MP4 源里的字幕本来就适合 MP4
+                out_name = f"{base_name}{suffix}{self._containers_for_rotate(ext)}"
+            elif "压缩" in mode:
+                out_name = f"{base_name}{suffix}.mp4"  # 压缩统一输出 mp4
             else:
                 out_name = f"{base_name}{suffix}{ext}"
 
@@ -3824,7 +4314,7 @@ class MainWindow(QMainWindow):
                         f"「{ext_lower}」容器无法封装文字字幕。\n\n"
                         f"文件：{os.path.basename(input_file)}\n\n"
                         "请使用 MP4 / MKV 格式的源文件；"
-                        "可先用「视频转码为 MP4」统一格式后再处理。",
+                        "可先用「极简压缩 (H.265)」统一格式后再处理。",
                     )
                     return []
 
@@ -3865,10 +4355,12 @@ class MainWindow(QMainWindow):
                 cmd.append(output_file)
 
             elif "极简压缩" in mode:
+                hdr = self._hdr_of(input_file)
+                self._note_hdr_hw(input_file, hdr)
                 cmd.extend(["-i", input_file])
                 
                 # 视频编码器与参数（与智能压缩共用同一套）
-                cmd.extend(self._hevc_video_params(crf_val))
+                cmd.extend(self._hevc_video_params(crf_val, hdr))
                 
                 # 智能音频控制
                 if self.check_smart_audio.isChecked():
@@ -3879,30 +4371,31 @@ class MainWindow(QMainWindow):
                 # 添加 faststart 加快移动端/网页加载
                 cmd.extend(["-movflags", "+faststart", output_file])
 
-            elif "视频转码" in mode:
-                cmd.extend(["-i", input_file])
-                
-                # 视频编码器与参数映射 (H.264)
-                if self.check_nvenc.isChecked():
-                    cmd.extend([
-                        "-c:v", "h264_nvenc", "-preset", "p4", 
-                        "-rc", "vbr", "-cq", crf_val, "-b:v", "0",
-                        "-pix_fmt", "yuv420p"
-                    ])
-                elif self.check_qsv.isChecked():
-                    cmd.extend([
-                        "-c:v", "h264_qsv", "-preset", "medium", 
-                        "-global_quality", crf_val, "-b:v", "0",
-                        "-pix_fmt", "yuv420p"
-                    ])
-                else:
-                    cmd.extend([
-                        "-c:v", "libx264", "-preset", "medium", "-crf", crf_val,
-                        "-pix_fmt", "yuv420p"
-                    ])
-                
-                # 音频固定转码为 AAC，并添加 faststart
-                cmd.extend(["-c:a", "aac", "-movflags", "+faststart", output_file])
+            elif "旋转" in mode:
+                hdr = self._hdr_of(input_file)
+                self._note_hdr_hw(input_file, hdr)
+                out_ext = self._containers_for_rotate(ext)
+
+                # -noautorotate 是这套参数的地基：用户选的角度必须作用在他看到的
+                # 那一帧上。ffmpeg 默认会先按源文件的旋转矩阵自转一次，不关掉的话
+                # 源 90° + 手动 90° 会变成 180°，白白转过头。
+                cmd = [self.ffmpeg_path, "-y", "-noautorotate", "-i", input_file]
+
+                # 只处理主视频轨（避开封面图那种 attached_pic 轨），音频 / 字幕全留
+                cmd.extend(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"])
+                if out_ext == ".mkv":
+                    # MKV 的字体附件是 ASS 字幕的依赖，不带过去字幕会换字体、错位
+                    cmd.extend(["-map", "0:t?"])
+
+                cmd.extend(["-vf", ",".join(self._rotate_filters())])
+                cmd.extend(self._hevc_video_params(
+                    crf_val, hdr, apple_tag=(out_ext == ".mp4")
+                ))
+                # 旋转不动音频，直接复制；字幕原样复制，不做格式转换
+                cmd.extend(["-c:a", "copy", "-c:s", "copy"])
+                if out_ext == ".mp4":
+                    cmd.extend(["-movflags", "+faststart"])
+                cmd.append(output_file)
 
             tasks.append((cmd, output_file))
 
@@ -3949,6 +4442,22 @@ class MainWindow(QMainWindow):
                 self._start_keyframe_scan(pending, kf_request)
                 return
 
+        # 重编码模式：HDR 与 SDR 的参数不同，先逐文件探一遍动态范围
+        if self._needs_hdr_scan():
+            if self.hdr_worker is not None and self.hdr_worker.isRunning():
+                self.log_text.append("🎨 HDR 检测正在进行中，请稍候…")
+                return
+            pending = [
+                p for p in (
+                    self.file_list.item(i).text()
+                    for i in range(self.file_list.count())
+                )
+                if os.path.normpath(p) not in self._hdr_info
+            ]
+            if pending:
+                self._start_hdr_scan(pending)
+                return
+
         # 智能压缩：第一次点击先做 bpp 检测，筛选完成后再次点击才真正压缩
         if "智能压缩" in self.combo_mode.currentText() and not self._smart_scanned:
             self.start_smart_scan()
@@ -3987,14 +4496,26 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         
         self.progress_bar.setValue(0)
-        if self._kf_just_scanned:
-            self._kf_just_scanned = False      # 关键帧查询刚跑过，保留那段日志
+        if self._kf_just_scanned or self._hdr_just_scanned:
+            # 关键帧查询 / 动态范围检测刚跑过，保留那段日志
+            self._kf_just_scanned = False
+            self._hdr_just_scanned = False
             self.log_text.append("")
         else:
             self.log_text.clear()
         self.log_text.append(f"准备处理 {len(tasks)} 个文件...\n")
         for note in self._run_notes:
             self.log_text.append(note)
+        if self._hdr_hw_files:
+            self.log_text.append(
+                "⚠️ 源为 HDR，硬编不写入亮度映射信息（master-display），建议优先 CPU："
+            )
+            for name in self._hdr_hw_files[:8]:
+                self.log_text.append("   • " + name)
+            if len(self._hdr_hw_files) > 8:
+                self.log_text.append(
+                    "   … 另有 {} 个".format(len(self._hdr_hw_files) - 8)
+                )
         self.log_subtitle_hint()
 
         self.worker = FFmpegWorker(tasks, self._output_notes)
@@ -4057,14 +4578,21 @@ class MainWindow(QMainWindow):
 
         self._log_scan_report(results)
 
+        # 检测时已经读过色彩信息，存下来给压缩用，避免再跑一遍 ffprobe
+        for r in results:
+            self._hdr_info[os.path.normpath(r["path"])] = r.get("hdr") or parse_hdr({})
+
+        crf_now = self.spin_crf.value()
         dlg = SmartScanDialog(
             results, self,
             ffmpeg_path=self.ffmpeg_path,
             ffprobe_path=self.ffprobe_path,
-            crf=self.spin_crf.value(),
+            crf=crf_now,
             log_sink=self.append_log,
-            video_params=self._hevc_video_params(self.spin_crf.value()),
+            video_params=self._hevc_video_params(crf_now),
             encoder_label=self._encoder_label(),
+            # 试压必须和正式压缩同参数；HDR 文件位深不同，按文件现算
+            params_factory=lambda hdr, c=crf_now: self._hevc_video_params(c, hdr),
         )
         if dlg.exec_() != QDialog.Accepted:
             self.log_text.append("已取消筛选，列表保持不变。")
@@ -4107,6 +4635,8 @@ class MainWindow(QMainWindow):
         def fmt(r):
             if r["ok"]:
                 tag = "  [VFR]" if r.get("vfr") else ""
+                if (r.get("hdr") or {}).get("hdr"):
+                    tag += "  [{}]".format(r["hdr"].get("label", "HDR"))
                 return (
                     "  • {}  bpp {:.4f}  {} {}×{} {:.2f}fps{}  {:.2f} Mbps".format(
                         r["path"], r["bpp"], r["codec"], r["width"],
@@ -4194,7 +4724,7 @@ class MainWindow(QMainWindow):
         retried_items = [r for r in ok_items if r.get("retried")]
         stopped_items = [r for r in results if r.get("stopped")]
         failed = [r for r in results if not r.get("ok") and not r.get("stopped")]
-        planned = len(getattr(self.worker, "tasks", []) or [])
+        planned = len(getattr(getattr(self, "worker", None), "tasks", []) or [])
         not_run = max(planned - len(results), 0)
 
         self.btn_run.setEnabled(True)
@@ -4269,38 +4799,64 @@ class MainWindow(QMainWindow):
                     "（取消：点下方「取消关机」按钮，或命令行执行 shutdown /a）"
                 )
 
-        # ---- 弹窗：成功、失败、中止用不同图标与标题 ----
-        msg = QMessageBox(self)
+        # ---- 结束提示：没排关机时用托盘通知替代弹窗，排了关机则弹窗 + 通知 ----
         retry_note = (
             f"其中 {len(retried_items)} 个文件经自动重试后成功。" if retried_items else ""
         )
+
         if failed:
-            msg.setWindowTitle("处理结束（有失败）")
-            msg.setIcon(QMessageBox.Warning)
-            msg.setText(f"批量处理结束：成功 {len(ok_items)} 个，失败 {len(failed)} 个。")
-            msg.setInformativeText(
-                retry_note + "失败原因见日志，失败产生的半成品已自动清理。是否打开输出文件夹？"
+            note_title = "处理结束（有失败）"
+            note_level = QSystemTrayIcon.Warning
+            note_body = "成功 {} 个，失败 {} 个，详情见日志".format(
+                len(ok_items), len(failed)
+            )
+            dlg_title, dlg_icon = "处理结束（有失败）", QMessageBox.Warning
+            dlg_text = "批量处理结束：成功 {} 个，失败 {} 个。".format(
+                len(ok_items), len(failed)
+            )
+            dlg_info = (
+                retry_note + "失败原因见日志，失败产生的半成品已自动清理。"
+                "是否打开输出文件夹？"
             )
         elif stopped_items or not_run:
-            msg.setWindowTitle("已中止")
-            msg.setIcon(QMessageBox.Information)
-            msg.setText(
-                f"批量处理已中止：完成 {len(ok_items)} 个，"
-                f"中止 {len(stopped_items)} 个，未执行 {not_run} 个。"
+            note_title = "处理已中止"
+            note_level = QSystemTrayIcon.Information
+            note_body = "完成 {} 个，中止 {} 个，未执行 {} 个".format(
+                len(ok_items), len(stopped_items), not_run
             )
-            msg.setInformativeText(retry_note + "是否打开输出文件夹？")
+            dlg_title, dlg_icon = "已中止", QMessageBox.Information
+            dlg_text = "批量处理已中止：完成 {} 个，中止 {} 个，未执行 {} 个。".format(
+                len(ok_items), len(stopped_items), not_run
+            )
+            dlg_info = retry_note + "是否打开输出文件夹？"
         else:
-            msg.setWindowTitle("完成")
-            msg.setIcon(QMessageBox.Information)
-            msg.setText("批量处理已结束！")
-            msg.setInformativeText(
-                retry_note + f"共完成 {len(ok_items)} 个任务。是否打开输出文件夹？"
+            note_title = "处理完成"
+            note_level = QSystemTrayIcon.Information
+            note_body = "共完成 {} 个任务".format(len(ok_items))
+            dlg_title, dlg_icon = "完成", QMessageBox.Information
+            dlg_text = "批量处理已结束！"
+            dlg_info = retry_note + "共完成 {} 个任务。是否打开输出文件夹？".format(
+                len(ok_items)
             )
+
         if shutdown_scheduled:
-            msg.setInformativeText(
-                msg.informativeText()
-                + "\n\n60 秒后自动关机；还需继续用电脑的话，点「取消关机」。"
-            )
+            note_body += " ｜ 60 秒后自动关机，点此打开窗口可取消"
+            note_level = QSystemTrayIcon.Warning
+            dlg_info += "\n\n60 秒后自动关机；还需继续用电脑的话，点「取消关机」。"
+            # 用户可能正看着别的窗口，先把主窗口带出来，弹窗才有依附对象
+            self._show_window()
+
+        # 排了关机时弹窗必须留（否则取消不了），通知只作补充；
+        # 没排关机时通知发得出去就不再弹窗，发不出去才回退到弹窗
+        delivered = self._notify(note_title, note_body, note_level, 10000)
+        if delivered and not shutdown_scheduled:
+            return
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle(dlg_title)
+        msg.setIcon(dlg_icon)
+        msg.setText(dlg_text)
+        msg.setInformativeText(dlg_info)
         btn_open = msg.addButton("📂 打开输出文件夹", QMessageBox.AcceptRole)
         msg.addButton("关闭", QMessageBox.RejectRole)
         btn_cancel_shutdown = None
@@ -4331,13 +4887,37 @@ class MainWindow(QMainWindow):
             self.btn_stop.setEnabled(False)
             if isinstance(self.worker, SmartScanWorker):
                 self.log_text.append("⏹ 正在取消 bpp 检测...")
+            elif isinstance(self.worker, HDRScanWorker):
+                self.log_text.append("⏹ 正在取消动态范围检测...")
             else:
                 self.log_text.append("⏹ 正在停止当前任务并清理半成品...")
 
     def closeEvent(self, event):
-        """关闭程序：有任务在跑时二次确认"""
+        """关闭窗口 = 最小化到托盘；只有托盘菜单的「退出」才真正结束进程"""
+        if self._system_shutdown:
+            # 系统正在关机 / 注销，直接放行，不要拦着
+            event.accept()
+            return
+
+        if not self._quit_requested:
+            event.ignore()
+            self.hide()
+            worker = getattr(self, "worker", None)
+            if worker is not None and worker.isRunning():
+                self._notify(
+                    "任务仍在后台继续",
+                    "窗口已最小化到托盘，任务不受影响。右键托盘图标可退出。",
+                )
+            else:
+                self._notify(
+                    "已最小化到托盘",
+                    "右键托盘图标可退出程序，双击图标可恢复窗口。",
+                )
+            return
+
         worker = getattr(self, "worker", None)
         if worker is not None and worker.isRunning():
+            self._show_window()          # 确认框需要依附一个可见的父窗口
             box = QMessageBox(self)
             box.setWindowTitle("正在处理")
             box.setIcon(QMessageBox.Warning)
@@ -4351,6 +4931,7 @@ class MainWindow(QMainWindow):
             box.addButton("取消", QMessageBox.RejectRole)
             box.exec_()
             if box.clickedButton() is not btn_quit:
+                self._quit_requested = False
                 event.ignore()
                 return
 
@@ -4360,6 +4941,8 @@ class MainWindow(QMainWindow):
             if not worker.wait(5000):
                 self.log_text.append("⚠️ 等待 ffmpeg 退出超时，界面将直接关闭。")
 
+        if self.tray is not None:
+            self.tray.hide()
         self.log_text.append("=" * 28 + " 退出 FFmpeg GUI " + "=" * 28)
         event.accept()
 
@@ -4389,7 +4972,9 @@ class MainWindow(QMainWindow):
             out_dir = self._output_dir_for(input_file)
             if "提取" in mode:
                 ext = ".mka"
-            elif "转码" in mode or "压缩" in mode:
+            elif "旋转" in mode:
+                ext = self._containers_for_rotate(ext)
+            elif "压缩" in mode:
                 ext = ".mp4"
 
         if not out_dir:
