@@ -2669,7 +2669,8 @@ class SmartScanDialog(QDialog):
             "bpp = 视频码率 ÷ (宽 × 高 × 帧率)，数值越低说明源片压得越充分。\n"
             "跳过阈值按编码器折算：H.264 < {:.3f}、HEVC < {:.3f}、AV1 < {:.3f}；"
             "边缘区为阈值至 {:.3f}（H.264）。\n"
-            "VFR（可变帧率）视频的 bpp 参考性较差，会标为「待试压」；勾选后点「试压」可实测压缩比。".format(
+            "VFR（可变帧率）视频的 bpp 参考性较差，会标为「待试压」；勾选后点「试压」可实测压缩比。\n"
+            "在任意文件行上点右键，可直接打开该文件或定位到它所在的文件夹。".format(
                 SMART_BPP_SKIP, SMART_BPP_SKIP * 1.10,
                 SMART_BPP_SKIP * 1.15, SMART_BPP_REVIEW,
             )
@@ -2687,6 +2688,9 @@ class SmartScanDialog(QDialog):
         self.table.setWordWrap(True)
         # 表格只用于勾选，不需要焦点框（否则单元格会套一圈虚线）
         self.table.setFocusPolicy(Qt.NoFocus)
+        # 右键某一行可以直接打开源文件或定位到它的目录
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_row_menu)
         # 说明列固定宽度，避免拉伸后随窗口变化
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setColumnWidth(0, 52)
@@ -2826,6 +2830,39 @@ class SmartScanDialog(QDialog):
         self.table.setItem(row, 6, note_item)
 
         self.table.setRowHeight(row, 44)
+
+    def _show_row_menu(self, pos):
+        """右键某一行：打开源文件，或在资源管理器里定位它
+
+        文件被移动或删除时，对应菜单项置灰而不是点了才报错。
+        """
+        row = self.table.rowAt(pos.y())
+        if row < 0 or row >= len(self.results):
+            return
+        path = self.results[row].get("path") or ""
+        if not path:
+            return
+
+        menu = QMenu(self.table)
+        act_open = menu.addAction("打开文件")
+        act_dir = menu.addAction("打开文件所在文件夹")
+
+        exists = os.path.isfile(path)
+        act_open.setEnabled(exists)
+        folder = os.path.dirname(path)
+        act_dir.setEnabled(bool(folder) and os.path.isdir(folder))
+        if not exists:
+            menu.addSeparator()
+            menu.addAction("源文件不存在").setEnabled(False)
+
+        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
+        if chosen is act_open:
+            try:
+                os.startfile(path)
+            except OSError as e:
+                QMessageBox.warning(self, "无法打开文件", "{}".format(e))
+        elif chosen is act_dir:
+            reveal_in_explorer(path)
 
     @staticmethod
     def _tip_for(r, note):
