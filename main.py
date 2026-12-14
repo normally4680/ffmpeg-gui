@@ -662,6 +662,25 @@ SMART_CODEC_FACTORS = {
     "prores": 0.0, "dnxhd": 0.0, "ffv1": 0.0, "rawvideo": 0.0, "v210": 0.0,
 }
 
+# 音频轨直拷进 MP4 的白名单：MP4 规范只接受这些编码 / 采样率，其余一律不改音频、
+# 改输出 MKV 兜底（MKV 什么音频都能装）。MP3 的 8k / 11.025k / 12k 属于
+# MPEG-2.5，ffmpeg 的 mp4 muxer 会直接拒写。
+MP4_COPY_AUDIO_CODECS = {"aac", "ac3", "eac3", "alac"}
+MP4_MP3_RATES = {16000, 22050, 24000, 32000, 44100, 48000}
+
+
+def audio_stream_fits_mp4(stream):
+    """判断一条音频流能否 -c:a copy 进 MP4，返回 (是否兼容, 音轨描述)"""
+    codec = (stream.get("codec_name") or "").lower() or "未知"
+    try:
+        rate = int(float(stream.get("sample_rate") or 0))
+    except (TypeError, ValueError):
+        rate = 0
+    label = "{}@{}Hz".format(codec, rate) if rate else codec
+    if codec == "mp3":
+        return rate in MP4_MP3_RATES, label
+    return codec in MP4_COPY_AUDIO_CODECS, label
+
 
 def parse_frame_rate(value):
     """把 30000/1001、29.97 这类帧率写法转成浮点，失败返回 0"""
@@ -895,14 +914,15 @@ def _probe_frame_side_data(ffprobe_path, path):
     return []
 
 
-def probe_hdr(ffprobe_path, path):
-    """起一次 ffprobe 读第一条视频流，拿动态范围信息
+def probe_stream_info(ffprobe_path, path):
+    """起一次 ffprobe 拿全重编码需要的信息：动态范围 + 音轨能否直拷进 MP4
 
     只有重编码模式才需要调用；无编码模式全程 -c copy，元数据原样带走。
+    返回 {"hdr": ..., "audio_ok": bool, "audio_bad": [不兼容音轨描述...]}
     """
-    empty = parse_hdr({})
+    result = {"hdr": parse_hdr({}), "audio_ok": True, "audio_bad": []}
     if not ffprobe_path:
-        return empty
+        return result
 
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -910,7 +930,6 @@ def probe_hdr(ffprobe_path, path):
     try:
         out = subprocess.run(
             [ffprobe_path, "-v", "error",
-             "-select_streams", "v:0",
              "-print_format", "json",
              "-show_streams", path],
             capture_output=True, text=True,
@@ -919,28 +938,43 @@ def probe_hdr(ffprobe_path, path):
         ).stdout
         data = json.loads(out or "{}")
     except Exception:
-        return empty
+        return result
 
+    hdr_done = False
     for stream in data.get("streams") or []:
-        if stream.get("codec_type") != "video":
-            continue
-        info = parse_hdr(stream)
-        # 判定是 HDR 却没有静态元数据：大概率是 MP4，去首帧 SEI 里补
-        if info["hdr"] and not info["master_display"]:
-            extra = _probe_frame_side_data(ffprobe_path, path)
-            if extra:
-                merged = dict(stream)
-                merged["side_data_list"] = extra
-                info = parse_hdr(merged)
-        return info
-    return empty
+        kind = stream.get("codec_type")
+        if kind == "audio":
+            fits, label = audio_stream_fits_mp4(stream)
+            if not fits:
+                result["audio_ok"] = False
+                result["audio_bad"].append(label)
+        elif kind == "video" and not hdr_done:
+            disp = stream.get("disposition", {}) or {}
+            if disp.get("attached_pic"):
+                continue
+            hdr_done = True
+            info = parse_hdr(stream)
+            # 判定是 HDR 却没有静态元数据：大概率是 MP4，去首帧 SEI 里补
+            if info["hdr"] and not info["master_display"]:
+                extra = _probe_frame_side_data(ffprobe_path, path)
+                if extra:
+                    merged = dict(stream)
+                    merged["side_data_list"] = extra
+                    info = parse_hdr(merged)
+            result["hdr"] = info
+    return result
+
+
+def probe_hdr(ffprobe_path, path):
+    """只取动态范围信息（probe_stream_info 的薄封装）"""
+    return probe_stream_info(ffprobe_path, path)["hdr"]
 
 
 def build_hevc_params(crf, hdr=None, hw="cpu", apple_tag=True):
     """H.265 编码参数：按动态范围决定位深与色彩标记
 
     hw: "cpu" / "nvenc" / "qsv"
-    apple_tag: 输出 MP4 时写 hvc1；hvc1 是 MP4 的标记，封进 MKV 没有意义
+    apple_tag: 输出 MP4 家族容器（MP4/MOV/M4V）时写 hvc1；封进 MKV 没有意义
     """
     hdr = hdr or {}
     is_hdr = bool(hdr.get("hdr"))
@@ -2144,6 +2178,8 @@ class SmartScanWorker(QThread):
             "review": SMART_BPP_REVIEW,
             "verdict": "error",
             "hdr": parse_hdr({}),
+            "audio_ok": True,        # 所有音轨都能 -c:a copy 进 MP4
+            "audio_bad": [],         # 不兼容的音轨描述，用于改 MKV 时提示
         }
 
         if not self.ffprobe_path:
@@ -2195,9 +2231,26 @@ class SmartScanWorker(QThread):
         duration = self._float(fmt.get("duration"))
         size = self._int(fmt.get("size")) or os.path.getsize(path)
         audio_rate = 0
+        audio_ok = True
+        audio_bad = []
         for s in data.get("streams", []):
-            if s.get("codec_type") == "audio":
-                audio_rate += self._int(s.get("bit_rate"))
+            if s.get("codec_type") != "audio":
+                continue
+            audio_rate += self._int(s.get("bit_rate"))
+            fits, label = audio_stream_fits_mp4(s)
+            if not fits:
+                audio_ok = False
+                audio_bad.append(label)
+
+        # 和 probe_stream_info 保持一致：MP4 的 HDR 元数据只在帧级 SEI 里，
+        # 流信息读不到时补探一次首帧（仅 HDR 且缺元数据才触发）
+        hdr = parse_hdr(video)
+        if hdr["hdr"] and not hdr["master_display"]:
+            extra = _probe_frame_side_data(self.ffprobe_path, path)
+            if extra:
+                merged = dict(video)
+                merged["side_data_list"] = extra
+                hdr = parse_hdr(merged)
 
         vbitrate = self._int(video.get("bit_rate"))
         source = "视频流码率"
@@ -2226,9 +2279,11 @@ class SmartScanWorker(QThread):
             "duration": duration,
             "size": size,
             "audio_bitrate": audio_rate,
+            "audio_ok": audio_ok,
+            "audio_bad": audio_bad,
             "bitrate": vbitrate,
             "bitrate_source": source,
-            "hdr": parse_hdr(video),
+            "hdr": hdr,
         })
 
         if width <= 0 or height <= 0:
@@ -2387,6 +2442,7 @@ class HDRScanWorker(QThread):
         self.files = files
         self.is_stopped = False
         self.is_paused = False
+        self.audio_compat = {}      # normpath -> (能否直拷进 MP4, 不兼容音轨描述)
 
     def pause_process(self):
         self.is_paused = True
@@ -2406,9 +2462,12 @@ class HDRScanWorker(QThread):
                 time.sleep(0.1)
             if self.is_stopped:
                 break
-            info = probe_hdr(self.ffprobe_path, path)
-            results[os.path.normpath(path)] = info
-            self.log_signal.emit(self._fmt(path, info))
+            info = probe_stream_info(self.ffprobe_path, path)
+            hdr = info["hdr"]
+            key = os.path.normpath(path)
+            results[key] = hdr
+            self.audio_compat[key] = (info["audio_ok"], info["audio_bad"])
+            self.log_signal.emit(self._fmt(path, hdr))
             self.progress_signal.emit(idx + 1, total)
         self.finished_signal.emit(results)
 
@@ -3085,6 +3144,8 @@ class MainWindow(QMainWindow):
         self._system_shutdown = False # 系统关机 / 注销，放行退出，不做拦截
         self._smart_scanned = False   # 智能压缩：当前列表是否已完成 bpp 筛选
         self._smart_vfr = set()       # 这批文件里哪些是 VFR（压缩时保留原始时间戳）
+        self._audio_compat = {}       # 智能压缩：源文件 -> (能否直拷进 MP4, 不兼容音轨描述)
+        self._container_notes = []    # 本轮因音频兼容改输出 MKV 的提示
         self._planned_outputs = {}    # 源文件 -> 本轮实际输出路径（含同名改名结果）
         self._run_notes = []          # 本轮需要写进日志的命名/覆盖提示
         self._kf_align = {}           # 源文件 -> 关键帧对齐结果（按请求时间缓存）
@@ -4027,6 +4088,9 @@ class MainWindow(QMainWindow):
 
         stopped = self.hdr_worker is not None and self.hdr_worker.is_stopped
         self._hdr_info.update(results)
+        if self.hdr_worker is not None:
+            # 同一次 ffprobe 得出的音轨兼容性，压缩时据此决定 MP4 / MKV
+            self._audio_compat.update(self.hdr_worker.audio_compat)
         if stopped:
             self.log_text.append("⏹ 动态范围检测已停止，任务未开始。")
             return
@@ -4141,13 +4205,26 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "错误", "请选择输出目录！")
                 return []
 
+            # 音频只能原样复制：装不进 MP4 就改输出 MKV 兜底，不去重编音频
+            audio_ok, audio_bad = self._audio_compat.get(
+                os.path.normpath(input_file), (True, [])
+            )
+            out_ext = ".mp4" if audio_ok else ".mkv"
+            if not audio_ok:
+                self._container_notes.append(
+                    "ℹ️ {}：音轨 {} 不符合 MP4 规范，改输出 MKV（音频原样保留）".format(
+                        os.path.basename(input_file), "、".join(audio_bad)
+                    )
+                )
             output_file = os.path.normpath(
-                os.path.join(out_dir, f"{base_name}{suffix}.mp4")
+                os.path.join(out_dir, f"{base_name}{suffix}{out_ext}")
             )
             hdr = self._hdr_of(input_file)
             self._note_hdr_hw(input_file, hdr)
             cmd = [self.ffmpeg_path, "-y", "-i", input_file]
-            cmd.extend(self._hevc_video_params(crf_val, hdr))
+            cmd.extend(self._hevc_video_params(
+                crf_val, hdr, apple_tag=(out_ext == ".mp4")
+            ))
             # VFR 源：保留原始时间戳，不补帧也不丢帧（只改编码，不动时间轴）
             # 只读启动时缓存的结果，这里绝不能现起子进程，否则界面会卡住
             if (os.path.normpath(input_file) in self._smart_vfr
@@ -4157,7 +4234,9 @@ class MainWindow(QMainWindow):
                 cmd.append("__SMART_AUDIO__")
             else:
                 cmd.extend(["-c:a", "copy"])
-            cmd.extend(["-movflags", "+faststart", output_file])
+            if out_ext == ".mp4":
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.append(output_file)
             tasks.append((cmd, output_file))
 
         return tasks
@@ -4166,6 +4245,7 @@ class MainWindow(QMainWindow):
         """生成所有执行任务（统一做同名输出去重，并记下实际输出路径）"""
         self._output_notes = {}
         self._hdr_hw_files = []
+        self._container_notes = []
         tasks = self._build_tasks()
         if not tasks:
             return tasks
@@ -4291,7 +4371,11 @@ class MainWindow(QMainWindow):
                 # 容器跟随源：MKV 能装任何字幕，MP4 源里的字幕本来就适合 MP4
                 out_name = f"{base_name}{suffix}{self._containers_for_rotate(ext)}"
             elif "压缩" in mode:
-                out_name = f"{base_name}{suffix}.mp4"  # 压缩统一输出 mp4
+                # 极简压缩：默认 MP4，音轨装不进 MP4 就改 MKV（音频仍原样复制）
+                audio_ok, _bad = self._audio_compat.get(
+                    os.path.normpath(input_file), (True, [])
+                )
+                out_name = f"{base_name}{suffix}{'.mp4' if audio_ok else '.mkv'}"
             else:
                 out_name = f"{base_name}{suffix}{ext}"
 
@@ -4394,10 +4478,23 @@ class MainWindow(QMainWindow):
             elif "极简压缩" in mode:
                 hdr = self._hdr_of(input_file)
                 self._note_hdr_hw(input_file, hdr)
+                # 音频只能原样复制：装不进 MP4 就改输出 MKV 兜底，不去重编音频
+                audio_ok, audio_bad = self._audio_compat.get(
+                    os.path.normpath(input_file), (True, [])
+                )
+                out_ext = ".mp4" if audio_ok else ".mkv"
+                if not audio_ok:
+                    self._container_notes.append(
+                        "ℹ️ {}：音轨 {} 不符合 MP4 规范，改输出 MKV（音频原样保留）".format(
+                            os.path.basename(input_file), "、".join(audio_bad)
+                        )
+                    )
                 cmd.extend(["-i", input_file])
                 
                 # 视频编码器与参数（与智能压缩共用同一套）
-                cmd.extend(self._hevc_video_params(crf_val, hdr))
+                cmd.extend(self._hevc_video_params(
+                    crf_val, hdr, apple_tag=(out_ext == ".mp4")
+                ))
                 
                 # 智能音频控制
                 if self.check_smart_audio.isChecked():
@@ -4405,8 +4502,10 @@ class MainWindow(QMainWindow):
                 else:
                     cmd.extend(["-c:a", "copy"])
                 
-                # 添加 faststart 加快移动端/网页加载
-                cmd.extend(["-movflags", "+faststart", output_file])
+                # 添加 faststart 加快移动端/网页加载（MKV 不适用）
+                if out_ext == ".mp4":
+                    cmd.extend(["-movflags", "+faststart"])
+                cmd.append(output_file)
 
             elif "旋转" in mode:
                 hdr = self._hdr_of(input_file)
@@ -4426,7 +4525,7 @@ class MainWindow(QMainWindow):
 
                 cmd.extend(["-vf", ",".join(self._rotate_filters())])
                 cmd.extend(self._hevc_video_params(
-                    crf_val, hdr, apple_tag=(out_ext == ".mp4")
+                    crf_val, hdr, apple_tag=(out_ext != ".mkv")
                 ))
                 # 旋转不动音频，直接复制；字幕原样复制，不做格式转换
                 cmd.extend(["-c:a", "copy", "-c:s", "copy"])
@@ -4479,6 +4578,13 @@ class MainWindow(QMainWindow):
                 self._start_keyframe_scan(pending, kf_request)
                 return
 
+        # 智能压缩：第一次点击先做 bpp 检测（同一次 ffprobe 顺带读出动态范围、
+        # 音轨兼容性），筛选完成后再次点击才真正压缩。放在 HDR 检测前面，
+        # 避免同一批文件先跑一遍 HDR 扫描、再跑一遍 bpp 扫描。
+        if "智能压缩" in self.combo_mode.currentText() and not self._smart_scanned:
+            self.start_smart_scan()
+            return
+
         # 重编码模式：HDR 与 SDR 的参数不同，先逐文件探一遍动态范围
         if self._needs_hdr_scan():
             if self.hdr_worker is not None and self.hdr_worker.isRunning():
@@ -4489,16 +4595,12 @@ class MainWindow(QMainWindow):
                     self.file_list.item(i).text()
                     for i in range(self.file_list.count())
                 )
-                if os.path.normpath(p) not in self._hdr_info
+                if (os.path.normpath(p) not in self._hdr_info
+                        or os.path.normpath(p) not in self._audio_compat)
             ]
             if pending:
                 self._start_hdr_scan(pending)
                 return
-
-        # 智能压缩：第一次点击先做 bpp 检测，筛选完成后再次点击才真正压缩
-        if "智能压缩" in self.combo_mode.currentText() and not self._smart_scanned:
-            self.start_smart_scan()
-            return
 
         tasks = self.generate_tasks()
         if not tasks:
@@ -4542,6 +4644,8 @@ class MainWindow(QMainWindow):
             self.log_text.clear()
         self.log_text.append(f"准备处理 {len(tasks)} 个文件...\n")
         for note in self._run_notes:
+            self.log_text.append(note)
+        for note in self._container_notes:
             self.log_text.append(note)
         if self._hdr_hw_files:
             self.log_text.append(
@@ -4649,6 +4753,13 @@ class MainWindow(QMainWindow):
         self._add_files_to_list(chosen)
         self._smart_scanned = True
         self._smart_vfr = vfr_paths
+        # 音轨兼容结果同样来自刚才那次 ffprobe，压缩时直接据此决定 MP4 / MKV
+        self._audio_compat.update({
+            os.path.normpath(r["path"]): (
+                r.get("audio_ok", True), list(r.get("audio_bad") or [])
+            )
+            for r in results
+        })
         self.log_text.append(
             "✅ 已用 {} 个文件替换列表（跳过 {} 个，源文件保持原位），"
             "点击「开始批量处理」开始压缩。".format(len(chosen), skipped)
@@ -4674,6 +4785,8 @@ class MainWindow(QMainWindow):
                 tag = "  [VFR]" if r.get("vfr") else ""
                 if (r.get("hdr") or {}).get("hdr"):
                     tag += "  [{}]".format(r["hdr"].get("label", "HDR"))
+                if r.get("audio_bad"):
+                    tag += "  [音轨 {} → 改输出 MKV]".format("、".join(r["audio_bad"]))
                 return (
                     "  • {}  bpp {:.4f}  {} {}×{} {:.2f}fps{}  {:.2f} Mbps".format(
                         r["path"], r["bpp"], r["codec"], r["width"],
