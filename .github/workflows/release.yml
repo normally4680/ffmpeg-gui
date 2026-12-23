@@ -3,11 +3,25 @@ name: Build and Release
 on:
   push:
     tags:
-      - 'v*'          # 只有推送形如 v1.0.0、v1.0.1 的 tag 时才触发
+      - 'v*'          # 只有推送形如 v1.0.0、v1.9.0 的 tag 时才触发
   workflow_dispatch:  # 也允许在 Actions 页面手动触发
+    inputs:
+      tag:
+        description: '要发布的 tag（例如 v1.9.0，需已推送到仓库）'
+        required: true
+        type: string
+      notes:
+        description: 'Release 更新日志；留空则读取附注 tag 的说明，再没有则自动生成'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write     # 发布 Release 需要写权限
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -16,6 +30,9 @@ jobs:
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@v5
@@ -33,7 +50,7 @@ jobs:
       # ==============================
       - name: 打包 - 单文件版 (Onefile)
         run: |
-          pyinstaller -F -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui-single main.py
+          pyinstaller -F -w --noconfirm --clean --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui-single main.py
           copy README.md dist\
           copy LICENSE dist\
 
@@ -42,7 +59,7 @@ jobs:
       # ==============================
       - name: 打包 - 文件夹版 (Onedir)
         run: |
-          pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui-folder main.py
+          pyinstaller -w --noconfirm --clean --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui-folder main.py
           copy README.md dist\ffmpeg-gui-folder\
           copy LICENSE dist\ffmpeg-gui-folder\
 
@@ -66,11 +83,53 @@ jobs:
             ffmpeg-gui-folder.zip
 
       # ==============================
-      # 4. 发布 Release
+      # 4. 准备 Release 更新日志
       # ==============================
-      - name: 发布 Release
+      - name: 准备更新日志
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          git fetch --tags --force >/dev/null 2>&1 || true
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > release-notes.md
+          elif git tag -l --format='%(contents)' "$RELEASE_TAG" | grep -q '[^[:space:]]'; then
+            git tag -l --format='%(contents)' "$RELEASE_TAG" > release-notes.md
+          else
+            : > release-notes.md
+          fi
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ==============================
+      # 5. 发布 Release
+      # ==============================
+      - name: 发布 Release（使用更新日志）
+        if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            ffmpeg-gui-single.zip
+            ffmpeg-gui-folder.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 发布 Release（自动生成说明）
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
           files: |
             ffmpeg-gui-single.zip
             ffmpeg-gui-folder.zip

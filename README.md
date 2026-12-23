@@ -140,6 +140,8 @@ python main.py
 4. 勾选「智能音频控制」时，程序会读取源音频码率：≤192 kbps 直接复制，>192 kbps 才转码为 192 kbps AAC
 
 > 默认输出 MP4 + `hvc1` 标签，可在 iPhone / Mac 上正常播放；若源音轨不符合 MP4 规范（如 8kHz mp3、PCM 等）自动改输出 MKV，音频原样复制不重编码。源是 HDR（HDR10 / HLG）时自动输出 10bit 并保留亮度元数据，详见 [HDR 识别与处理](#hdr-识别与处理)。
+>
+> 压缩会显式映射全部音轨与字幕：输出 MKV 时字幕原样复制；输出 MP4 时文本字幕转为 `mov_text`（ASS/SSA 会丢失特效样式），位图字幕（PGS / DVD 等）会跳过并在日志中提示。每个模式的 CRF 数值会分别记忆，切换模式不会冲掉你手动调过的值。
 
 ### 智能压缩（bpp 预筛）
 
@@ -354,7 +356,7 @@ video_processed_avi.mp4
 - 只有一个文件，上限 10MB；超出后保留最后 5MB、丢弃最早内容，不会生成 `.1` 之类的备份
 - 程序目录不可写时（例如安装在 Program Files），自动改写到 `%LOCALAPPDATA%\ffmpeg-gui\`
 - 处理中直接关窗口会最小化到托盘，任务继续跑；要真正终止得从托盘菜单退出，此时才会二次确认并清理半成品
-- 界面最多保留 3000 行，超出后丢弃最早的（只影响界面，落盘文件按 10MB 轮转独立管理）
+- 界面最多保留 3000 行（攒到 3200 行时一次性裁剪回 3000，只影响界面；落盘文件按 10MB 轮转独立管理）
 
 **滚动行为**：默认贴着最新一行走；一旦你向上翻阅历史日志，新日志进来时不会把视图拽回底部；滚回底部后自动恢复跟随。
 
@@ -379,7 +381,9 @@ frame=11 fps=0.0 q=30.0 size=0KiB time=00:00:02.04 bitrate=0.2kbits/s dup=1 drop
 
 ```
 ffmpeg-gui/
-├── main.py              # 主程序（界面 + 任务生成 + 线程）
+├── main.py              # 主程序（界面 + 任务生成 + 调度）
+├── ffmpeg_core.py       # 模式定义、ffprobe 探测、HDR / 参数构建与通用工具（不依赖 Qt）
+├── workers.py           # 后台线程（FFmpeg / 扫描 / 试压）与轨道管理、检测结果对话框
 ├── requirements.txt     # 依赖清单
 ├── screenshots/         # 界面截图
 ├── ffmpeg-gui.log       # 运行时自动生成（最大 10MB）
@@ -409,7 +413,17 @@ pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui main.py
 
 ### 自动构建与发布
 
-仓库已配置 GitHub Actions：推送形如 `v1.8.0` 的 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并创建对应的 Release。也可以在 Actions 页面手动触发。
+仓库已配置 GitHub Actions：推送形如 `v1.9.0` 的附注 tag 时，会自动在 `windows-latest` 上构建单文件版与目录版两个 ZIP，并用 **tag 说明作为 Release 更新日志**（tag 没有说明时回退到自动生成）。也可以在 Actions 页面手动触发，填写 `tag` 和可选的 `notes`（多行更新日志）。
+
+## 📝 更新日志
+
+### v1.9.0
+- 新增：压缩显式保留全部音轨；MP4 文本字幕转 `mov_text`（ASS/SSA 会丢样式），位图字幕跳过并提示；MKV 字幕原样复制
+- 新增：各处理模式独立记忆 CRF 设置
+- 优化：启动硬件检测移到后台；批量 ffprobe 检测支持 4 线程并发；日志批量裁剪与轮转写入开销降低
+- 优化：拆分为 `main.py` / `workers.py` / `ffmpeg_core.py`，模式判定改用稳定 key
+- 修复：无托盘环境关窗残留、停止竞态、快速切换文件线程异常、扫描/试压异常卡死、缓存失效、MKV 成品定位、合并临时文件冲突等问题
+- 其他：启用高 DPI 支持
 
 ## 🗺️ 路线图
 
@@ -432,6 +446,7 @@ pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui main.py
 - [x] 视频旋转 / 镜像（左转 / 右转 / 180° / 水平 / 垂直镜像）
 - [x] HDR 识别与 10bit 输出（含 master-display / max-cll 元数据）
 - [x] 移除 H.264 转码模式，重编码统一走 H.265
+- [x] 架构拆分（ffmpeg_core / workers）、并发探测与稳定性优化（v1.9.0）
 
 ## 🤝 贡献
 
