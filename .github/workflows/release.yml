@@ -83,6 +83,21 @@ jobs:
             ffmpeg-gui-folder.zip
 
       # ==============================
+      # 3.5 冒烟测试：提前拦下依赖升级导致的启动崩溃
+      # ==============================
+      - name: 冒烟测试目录版
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $p = Start-Process -FilePath 'dist\ffmpeg-gui-folder\ffmpeg-gui-folder.exe' -PassThru
+          Start-Sleep -Seconds 6
+          if ($p.HasExited) {
+            throw "目录版启动后异常退出，返回码 $($p.ExitCode)"
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "目录版启动正常"
+
+      # ==============================
       # 4. 准备 Release 更新日志
       # ==============================
       - name: 准备更新日志

@@ -417,6 +417,9 @@ pyinstaller -w --icon=app.ico --add-data "app.ico;." --name ffmpeg-gui main.py
 
 ## 📝 更新日志
 
+### v1.9.1
+- 修复：锁定 `PyQt5==5.15.11`，解决 PyQt5 5.15.12 在 Windows 上启动偶发 `0xC0000005` 崩溃导致程序打不开的问题
+
 ### v1.9.0
 - 新增：压缩显式保留全部音轨；MP4 文本字幕转 `mov_text`（ASS/SSA 会丢样式），位图字幕跳过并提示；MKV 字幕原样复制
 - 新增：各处理模式独立记忆 CRF 设置
