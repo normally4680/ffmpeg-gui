@@ -630,19 +630,25 @@ class DropListWidget(QListWidget):
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
-        if not event.mimeData().hasUrls():
+        if not self.isEnabled() or not event.mimeData().hasUrls():
             event.ignore()
             return
 
@@ -676,19 +682,25 @@ class DropSubtitleEdit(QLineEdit):
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
-        if not event.mimeData().hasUrls():
+        if not self.isEnabled() or not event.mimeData().hasUrls():
             event.ignore()
             return
         for url in event.mimeData().urls():
@@ -742,6 +754,12 @@ class MainWindow(QMainWindow):
         self._kf_just_scanned = False
         self._hdr_just_scanned = False
         self.scan_worker = None
+        # 界面可用性统一由 _refresh_ui_state 计算，这里只存原始状态
+        self._busy = False                # 主流程（扫描/编码）进行中，锁住列表与参数区
+        self._has_nvenc = False           # 硬件编码能力，检测到才允许勾选
+        self._has_qsv = False
+        self._media_info_running = False  # 独立后台任务：媒体信息查询
+        self._overhead_running = False    # 独立后台任务：冗余度扫描
         self.log_writer = LogFileWriter()
 
         self._duration_timer = QTimer(self)
@@ -1156,8 +1174,9 @@ class MainWindow(QMainWindow):
         if error:
             self.log_text.append(f"⚠️ 硬件加速检测失败: {error}")
             return
-        self.check_nvenc.setEnabled(has_nvenc)
-        self.check_qsv.setEnabled(has_qsv)
+        self._has_nvenc = bool(has_nvenc)
+        self._has_qsv = bool(has_qsv)
+        self._refresh_ui_state()   # 检测回来时若正在跑任务，保持禁用
 
         msg = "🔍 硬件加速检测: "
         if has_nvenc:
@@ -1229,6 +1248,52 @@ class MainWindow(QMainWindow):
             self.check_nvenc.show()
             self.check_qsv.show()
 
+        # 显示/隐藏不改变可用性，但控件重排后统一再刷一遍（初始化也走这里）
+        self._refresh_ui_state()
+
+    def _refresh_ui_state(self):
+        """按当前状态统一刷新控件可用性（唯一的 setEnabled 入口）
+
+        - 主流程（关键帧查询 / HDR 扫描 / bpp 扫描 / 编码）进行中：锁列表、模式与参数区
+        - 独立后台任务（媒体信息、冗余度扫描）只锁各自按钮，不阻塞其它操作
+        - 列表为空 / 没有选中时，对应的列表操作直接灰掉
+        - 自动关机勾选不锁：运行中也可以随时改
+        """
+        idle = not self._busy
+        count = self.file_list.count()
+        has_sel = bool(self.file_list.selectedItems())
+
+        self.file_list.setEnabled(idle)
+        self.btn_add_files.setEnabled(idle)
+        self.btn_add_folder.setEnabled(idle)
+        self.btn_remove_selected.setEnabled(idle and has_sel)
+        self.btn_clear_files.setEnabled(idle and count > 0)
+        self.btn_media_info.setEnabled(
+            idle and count > 0 and not self._media_info_running
+        )
+        self.btn_scan_overhead.setEnabled(
+            idle and count > 0 and not self._overhead_running
+        )
+
+        self.combo_mode.setEnabled(idle)
+        for w in (
+            self.check_start, self.edit_start, self.check_end, self.edit_end,
+            self.check_keyframe, self.edit_sub, self.btn_select_sub,
+            self.check_smart_audio, self.spin_crf,
+            self.combo_rotate, self.check_hflip, self.check_vflip,
+            self.check_same_dir, self.edit_suffix,
+        ):
+            w.setEnabled(idle)
+        # 硬编选项还要看硬件是否支持；运行中即使支持也不给改
+        self.check_nvenc.setEnabled(idle and self._has_nvenc)
+        self.check_qsv.setEnabled(idle and self._has_qsv)
+        # 输出目录：勾了「同源目录」就不需要手填
+        manual_out = idle and not self.check_same_dir.isChecked()
+        self.edit_out_dir.setEnabled(manual_out)
+        self.btn_select_out_dir.setEnabled(manual_out)
+
+        self._update_track_button_state()
+
     def _update_track_button_state(self):
         """轨道管理按钮：只在该模式下显示，且列表里只选中一个文件时才可点击"""
         if self._mode_key() != "track":
@@ -1237,10 +1302,10 @@ class MainWindow(QMainWindow):
 
         self.btn_track.setVisible(True)
         selected = self.file_list.selectedItems()
-        has_one = len(selected) == 1
+        has_one = len(selected) == 1 and not self._busy
         self.btn_track.setEnabled(has_one)
 
-        if not has_one:
+        if len(selected) != 1:
             self.btn_track.setText("轨道管理…")
             self.btn_track.setToolTip("请先在列表里只选中一个文件")
             return
@@ -1279,6 +1344,10 @@ class MainWindow(QMainWindow):
 
     def _on_files_dropped(self, files):
         """处理从外部拖入到列表的媒体文件"""
+        # 列表虽已被禁用，拖拽仍可能绕过状态锁，这里兜底
+        if self._busy:
+            self.log_text.append("⏳ 正在处理任务，暂时不能往列表里添加文件")
+            return
         added = self._add_files_to_list(files)
         if added > 0:
             self.log_text.append(f"📥 拖入添加了 {added} 个文件")
@@ -1287,6 +1356,8 @@ class MainWindow(QMainWindow):
 
     def _on_subtitle_dropped(self, path):
         """处理从外部拖入的字幕文件"""
+        if self._busy:
+            return
         self.log_text.append(f"📥 已选择字幕: {os.path.basename(path)}")
 
     def add_folder(self):
@@ -1334,10 +1405,13 @@ class MainWindow(QMainWindow):
             if not self.file_list.selectedItems():
                 self.file_list.setCurrentRow(0)
 
+        self._refresh_ui_state()
         return added
 
     def show_media_info(self):
         """用 ffprobe 展示媒体信息（后台线程，避免卡 UI）"""
+        if self._busy:
+            return
         # 优先处理选中项；若无选中，只查最后一个文件（避免扫描整个列表）
         selected = self.file_list.selectedItems()
         if selected:
@@ -1354,7 +1428,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", "媒体信息查询正在进行中，请稍候...")
                 return
 
-        self.btn_media_info.setEnabled(False)
+        self._media_info_running = True
+        self._refresh_ui_state()
         self.log_text.append("\n⏳ 正在读取媒体信息，请稍候...")
 
         self._media_info_worker = MediaInfoWorker(self.ffprobe_path, files)
@@ -1363,7 +1438,10 @@ class MainWindow(QMainWindow):
         self._media_info_worker.start()
 
     def _on_media_info_finished(self):
-        self.btn_media_info.setEnabled(True)
+        # 不直接 setEnabled(True)：查询期间可能进入了主流程或列表被清空，
+        # 统一走 _refresh_ui_state 按当前状态决定
+        self._media_info_running = False
+        self._refresh_ui_state()
 
     def _cancel_duration_probe(self):
         self._duration_timer.stop()
@@ -1371,7 +1449,7 @@ class MainWindow(QMainWindow):
         self._duration_token += 1
 
     def on_file_selection_changed(self):
-        self._update_track_button_state()
+        self._refresh_ui_state()
         self._cancel_duration_probe()
 
         selected = self.file_list.selectedItems()
@@ -1450,6 +1528,7 @@ class MainWindow(QMainWindow):
         self._invalidate_paths(paths)
         self._reset_smart_state()
         self._update_track_button_state()
+        self._refresh_ui_state()
 
     def clear_files(self):
         paths = [
@@ -1470,6 +1549,7 @@ class MainWindow(QMainWindow):
         self._track_plan = None
         self._reset_smart_state()
         self._update_track_button_state()
+        self._refresh_ui_state()
 
     def select_subtitle(self):
         file, _ = QFileDialog.getOpenFileName(
@@ -1479,10 +1559,8 @@ class MainWindow(QMainWindow):
             self.edit_sub.setText(file)
 
     def toggle_out_dir(self, state):
-        """切换输出目录方式"""
-        is_same = state == Qt.Checked
-        self.edit_out_dir.setEnabled(not is_same)
-        self.btn_select_out_dir.setEnabled(not is_same)
+        """切换输出目录方式（可用性统一由 _refresh_ui_state 重新计算）"""
+        self._refresh_ui_state()
 
     def select_out_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "选择输出目录")
@@ -2346,6 +2424,7 @@ class MainWindow(QMainWindow):
                 "⚠️ 已确认覆盖 {} 个已存在的输出文件。".format(len(existing))
             )
 
+        self._set_list_busy(True)
         self.btn_run.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_pause.setText("⏸ 暂停")
@@ -2404,16 +2483,12 @@ class MainWindow(QMainWindow):
         self.scan_worker.start()
 
     def _set_list_busy(self, busy):
-        """扫描期间锁住列表与模式，避免边扫边改导致结果错位"""
-        for w in (
-            self.file_list, self.combo_mode,
-            self.btn_add_files, self.btn_add_folder,
-            self.btn_remove_selected, self.btn_clear_files,
-            self.btn_media_info, self.btn_scan_overhead,
-        ):
-            w.setEnabled(not busy)
-        if not busy:
-            self._update_track_button_state()
+        """主流程（扫描/编码）进行中：锁住列表、模式与参数区，避免边跑边改导致状态错位
+
+        只改状态标志，具体控件可用性统一由 _refresh_ui_state 计算。
+        """
+        self._busy = bool(busy)
+        self._refresh_ui_state()
 
     def _on_scan_progress(self, done, total):
         self.progress_bar.setValue(done)
@@ -2597,6 +2672,12 @@ class MainWindow(QMainWindow):
 
     def processing_finished(self, results=None):
         self._cleanup_temp_files()
+        # 解锁与按钮恢复必须放在 _closing 早退之前，否则关闭流程会漏掉解锁
+        self._set_list_busy(False)
+        self.btn_run.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("⏸ 暂停")
+        self.btn_stop.setEnabled(False)
         if self._closing:
             # 关闭流程中不再弹收尾对话框
             return
@@ -2607,11 +2688,6 @@ class MainWindow(QMainWindow):
         failed = [r for r in results if not r.get("ok") and not r.get("stopped")]
         planned = len(getattr(getattr(self, "worker", None), "tasks", []) or [])
         not_run = max(planned - len(results), 0)
-
-        self.btn_run.setEnabled(True)
-        self.btn_pause.setEnabled(False)
-        self.btn_pause.setText("⏸ 暂停")
-        self.btn_stop.setEnabled(False)
 
         # ---- 处理汇总 ----
         self.log_text.append("\n" + "=" * 52)
@@ -2948,6 +3024,8 @@ class MainWindow(QMainWindow):
 
     def scan_overhead(self):
         """扫描列表文件的冗余度"""
+        if self._busy:
+            return
         if self.file_list.count() == 0:
             QMessageBox.warning(self, "提示", "列表中没有文件，请先添加")
             return
@@ -2964,7 +3042,8 @@ class MainWindow(QMainWindow):
         else:
             files = [self.file_list.item(i).text() for i in range(self.file_list.count())]
 
-        self.btn_scan_overhead.setEnabled(False)
+        self._overhead_running = True
+        self._refresh_ui_state()
         self.log_text.append("\n⏳ 正在扫描文件冗余度，请稍候...")
 
         self._overhead_worker = OverheadScannerWorker(self.ffprobe_path, files)
@@ -2973,7 +3052,8 @@ class MainWindow(QMainWindow):
         self._overhead_worker.start()
 
     def _on_overhead_finished(self):
-        self.btn_scan_overhead.setEnabled(True)
+        self._overhead_running = False
+        self._refresh_ui_state()
 
 if __name__ == "__main__":
     # 先关掉 WER 崩溃弹窗，再启动界面：否则 ffmpeg 崩溃会弹框并卡住整个队列
