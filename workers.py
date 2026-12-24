@@ -28,6 +28,17 @@ from ffmpeg_core import (
 )
 
 
+def style_menu(menu):
+    """让 QMenu 跟随全局 QSS：去掉系统边框并开透明底，圆角才会生效
+
+    不调用的话菜单会沿用 Windows 原生样式，和界面里的卡片风格对不上。
+    """
+    menu.setWindowFlags(
+        menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+    )
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+
+
 class FFmpegWorker(QThread):
     progress_signal = pyqtSignal(int, int)  # 当前进度, 总数
     log_signal = pyqtSignal(str)  # 日志输出
@@ -1893,6 +1904,7 @@ class SmartScanDialog(QDialog):
             return
 
         menu = QMenu(self.table)
+        style_menu(menu)
         act_open = menu.addAction("打开文件")
         act_dir = menu.addAction("打开文件所在文件夹")
 

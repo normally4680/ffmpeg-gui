@@ -60,6 +60,7 @@ from workers import (
     FFmpegWorker, DurationWorker, MediaInfoWorker, OverheadScannerWorker,
     TrackProbeWorker, TrackDialog, SmartScanWorker, KeyframeAlignWorker,
     HDRScanWorker, SmartTrialWorker, SmartScanDialog, HardwareDetectWorker,
+    style_menu,
 )
 
 # ==========================================
@@ -609,6 +610,33 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     background: transparent;
 }
 
+/* ---------- 右键 / 托盘菜单 ---------- */
+QMenu {
+    background-color: $card;
+    border: 1px solid $border;
+    border-radius: $rc;
+    padding: 5px;
+}
+QMenu::item {
+    padding: 7px 26px 7px 12px;
+    border-radius: $rs;
+    background: transparent;
+    color: $text;
+}
+QMenu::item:selected {
+    background-color: #E5F2FB;
+    color: $text;
+}
+QMenu::item:disabled {
+    color: #A8B0BE;
+    background: transparent;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #E4E9F1;
+    margin: 4px 8px;
+}
+
 /* ---------- 其余容器 ---------- */
 QLabel {
     background: transparent;
@@ -628,9 +656,10 @@ class DropListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self.drop_allowed = True   # 主流程忙碌时置 False，挡住拖入
 
     def dragEnterEvent(self, event):
-        if not self.isEnabled():
+        if not self.drop_allowed:
             event.ignore()
             return
         if event.mimeData().hasUrls():
@@ -639,7 +668,7 @@ class DropListWidget(QListWidget):
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if not self.isEnabled():
+        if not self.drop_allowed:
             event.ignore()
             return
         if event.mimeData().hasUrls():
@@ -648,7 +677,7 @@ class DropListWidget(QListWidget):
             event.ignore()
 
     def dropEvent(self, event):
-        if not self.isEnabled() or not event.mimeData().hasUrls():
+        if not self.drop_allowed or not event.mimeData().hasUrls():
             event.ignore()
             return
 
@@ -1047,6 +1076,8 @@ class MainWindow(QMainWindow):
         self.btn_select_sub.clicked.connect(self.select_subtitle)
         self.check_same_dir.stateChanged.connect(self.toggle_out_dir)
         self.btn_select_out_dir.clicked.connect(self.select_out_dir)
+        self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.file_list.customContextMenuRequested.connect(self._show_file_menu)
         self.btn_run.clicked.connect(self.start_processing)
         self.btn_open_out.clicked.connect(self.open_output_folder)
         self.file_list.itemSelectionChanged.connect(self.on_file_selection_changed)
@@ -1076,6 +1107,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip("FFmpeg GUI 批量处理工具")
 
         menu = QMenu(self)
+        style_menu(menu)
         menu.addAction("显示主窗口").triggered.connect(self._show_window)
         menu.addAction("打开输出文件夹").triggered.connect(self.open_output_folder)
         menu.addSeparator()
@@ -1254,7 +1286,8 @@ class MainWindow(QMainWindow):
     def _refresh_ui_state(self):
         """按当前状态统一刷新控件可用性（唯一的 setEnabled 入口）
 
-        - 主流程（关键帧查询 / HDR 扫描 / bpp 扫描 / 编码）进行中：锁列表、模式与参数区
+        - 主流程（关键帧查询 / HDR 扫描 / bpp 扫描 / 编码）进行中：锁改动类操作、
+          模式与参数区；列表本身保持可浏览，仅禁止拖入
         - 独立后台任务（媒体信息、冗余度扫描）只锁各自按钮，不阻塞其它操作
         - 列表为空 / 没有选中时，对应的列表操作直接灰掉
         - 自动关机勾选不锁：运行中也可以随时改
@@ -1263,7 +1296,9 @@ class MainWindow(QMainWindow):
         count = self.file_list.count()
         has_sel = bool(self.file_list.selectedItems())
 
-        self.file_list.setEnabled(idle)
+        # 列表本身不禁用：编码期间仍可滚动、查看、右键打开源文件；
+        # 只禁掉会改动列表的操作，拖入另由 drop_allowed 挡住
+        self.file_list.drop_allowed = idle
         self.btn_add_files.setEnabled(idle)
         self.btn_add_folder.setEnabled(idle)
         self.btn_remove_selected.setEnabled(idle and has_sel)
@@ -1448,9 +1483,43 @@ class MainWindow(QMainWindow):
         self._pending_duration_path = ""
         self._duration_token += 1
 
+    def _show_file_menu(self, pos):
+        """列表文件右键菜单：打开源文件 / 在资源管理器中定位"""
+        item = self.file_list.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.file_list.setCurrentItem(item)
+
+        path = item.text()
+        exists = os.path.isfile(path)
+        folder = os.path.dirname(path)
+
+        menu = QMenu(self.file_list)
+        style_menu(menu)
+        act_open = menu.addAction("打开文件")
+        act_dir = menu.addAction("打开文件所在文件夹")
+        act_open.setEnabled(exists)
+        act_dir.setEnabled(bool(folder) and os.path.isdir(folder))
+        if not exists:
+            menu.addSeparator()
+            menu.addAction("源文件不存在").setEnabled(False)
+
+        chosen = menu.exec_(self.file_list.viewport().mapToGlobal(pos))
+        if chosen is act_open:
+            try:
+                os.startfile(path)
+            except OSError as e:
+                QMessageBox.warning(self, "无法打开文件", "{}".format(e))
+        elif chosen is act_dir:
+            reveal_in_explorer(path)
+
     def on_file_selection_changed(self):
         self._refresh_ui_state()
         self._cancel_duration_probe()
+        # 编码期间浏览列表不查时长，避免平白多起 ffprobe 子进程
+        if self._busy:
+            return
 
         selected = self.file_list.selectedItems()
         if len(selected) != 1:
