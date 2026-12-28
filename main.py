@@ -32,11 +32,16 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
     QMenu,
     QSystemTrayIcon,
+    QShortcut,
+    QFrame,
 )
 from string import Template
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint, QRegularExpression
+from PyQt5.QtCore import (
+    Qt, QThread, QTimer, pyqtSignal, QPoint, QRegularExpression, QSize, QEvent,
+)
 from PyQt5.QtGui import (QIcon, QColor, QPainter, QPixmap, QPen, QPolygon,
-                         QTextCursor, QRegularExpressionValidator)
+                         QTextCursor, QRegularExpressionValidator, QKeySequence,
+                         QTextCharFormat)
 from ffmpeg_core import (
     CREATE_NO_WINDOW, app_dir, resource_path, norm_key, file_meta,
     hidden_startupinfo, run_capture, ffprobe_json,
@@ -50,6 +55,7 @@ from ffmpeg_core import (
     HDR_TRANSFERS, HDR_TRANSFER_LABEL, pix_fmt_depth, _side_num, parse_hdr,
     MOV_TEXT_SOURCE_CODECS, BITMAP_SUB_CODECS, _probe_frame_side_data,
     inspect_streams, probe_stream_info, even_pad_filter, build_hevc_params,
+    is_dovi, dovi_label,
     SMART_VFR_TOLERANCE, SMART_TRIAL_SAVING, SMART_TRIAL_SECONDS, SMART_TRIAL_POINTS,
     _FPS_MODE_SUPPORT, is_vfr, supports_fps_mode, warm_up_fps_mode, build_ext_filter,
     NTSTATUS_HINTS, ERRNO_HINTS, describe_return_code,
@@ -156,6 +162,53 @@ class LogFileWriter:
                 pass
 
 
+def _search_bar_pixmap(kind, size=16):
+    """内存里画搜索条小图标：search 放大镜 / up 上箭头 / down 下箭头"""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(QColor(COLOR_MUTED))
+    pen.setWidthF(1.7)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    if kind == "search":
+        p.drawEllipse(3, 3, 8, 8)
+        p.drawLine(10, 10, 14, 14)
+    elif kind == "up":
+        p.drawPolyline(QPolygon([QPoint(4, 10), QPoint(8, 6), QPoint(12, 10)]))
+    else:
+        p.drawPolyline(QPolygon([QPoint(4, 6), QPoint(8, 10), QPoint(12, 6)]))
+    p.end()
+    return pm
+
+
+def _jump_icon_pixmap(size=18):
+    """回到底部按钮的空心粗箭头（参考图那样的描边块状下箭头）"""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(QColor("#4B5563"))
+    pen.setWidthF(2.0)
+    pen.setJoinStyle(Qt.RoundJoin)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    s = size / 18.0
+    pts = [
+        (6.1, 2.2), (11.9, 2.2),          # 箭杆顶边
+        (11.9, 9.2), (15.8, 9.2),         # 右肩
+        (9.0, 15.8),                      # 箭头尖
+        (2.2, 9.2), (6.1, 9.2),           # 左肩
+    ]
+    p.drawPolygon(QPolygon([QPoint(round(x * s), round(y * s)) for x, y in pts]))
+    p.end()
+    return pm
+
+
 class LogView(QTextEdit):
     """日志框：append 到界面的同时写入日志文件
 
@@ -163,16 +216,150 @@ class LogView(QTextEdit):
     - 在底部（含几个像素误差）→ 追加后继续贴底，跟随最新日志
     - 已被用户向上翻阅 → 保持当前视图不动，不把人拽回底部
     滚回底部后自动恢复跟随，无需额外开关。
+
+    两个浮动控件（都是 LogView 的子控件，不随日志内容滚动、不挤占布局）：
+    - 右下方「回到底部」圆形按钮：仅在翻离底部时出现，点一下回底并恢复跟随
+    - 右上方搜索条：日志框聚焦时 Ctrl+F 打开，Esc 关闭，搜索当前显示的日志
     """
 
     FOLLOW_TOLERANCE = 6    # 距底部多少像素内仍视为"在跟随"
     MAX_BLOCKS = 3000       # 界面里最多保留的日志行数
     TRIM_BATCH = 200        # 超出上限后再多攒 200 行一次性裁剪，避免每行都重建文档
+    SEARCH_DEBOUNCE_MS = 150  # 日志追加时延迟刷新匹配，避免逐行全量扫描
+    SEARCH_BAR_W = 300
+    SEARCH_BAR_H = 34
+    OVERLAY_MARGIN = 8
 
     def __init__(self, writer=None, parent=None):
         super().__init__(parent)
         self._writer = writer
+        self.setFocusPolicy(Qt.StrongFocus)   # 只读也要能拿到键盘焦点，Ctrl+F 才生效
 
+        self._matches = []        # 当前关键词的全部匹配 [(start, end), ...]
+        self._match_index = -1    # 当前定位的匹配下标（0 起），无匹配为 -1
+        self._search_text = ""    # 已应用搜索的关键词
+
+        self._build_jump_button()
+        self._build_search_bar()
+
+        bar = self.verticalScrollBar()
+        bar.valueChanged.connect(self._update_jump_button)
+        bar.rangeChanged.connect(self._on_scroll_range_changed)
+        self.document().contentsChanged.connect(self._on_contents_changed)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(self.SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._refresh_search_after_doc_change)
+
+        self._find_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._find_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._find_shortcut.activated.connect(self._open_search)
+
+    # ---------- 浮动控件构建 ----------
+    def _build_jump_button(self):
+        btn = QPushButton(self)
+        btn.setObjectName("logJumpBtn")
+        btn.setFixedSize(36, 36)
+        btn.setIcon(QIcon(_jump_icon_pixmap(18)))
+        btn.setIconSize(QSize(18, 18))
+        btn.setToolTip("回到底部")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)   # 不抢日志框的键盘焦点
+        btn.clicked.connect(self._scroll_to_bottom)
+        btn.hide()
+        self._btn_jump = btn
+
+    def _build_search_bar(self):
+        box = QFrame(self)
+        box.setObjectName("logSearchBar")
+        box.setFixedSize(self.SEARCH_BAR_W, self.SEARCH_BAR_H)
+        box.hide()
+        self._search_bar = box
+
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(10, 4, 6, 4)
+        lay.setSpacing(2)
+
+        icon = QLabel(box)
+        icon.setPixmap(_search_bar_pixmap("search"))
+        icon.setFixedSize(16, 16)
+        lay.addWidget(icon)
+
+        inp = QLineEdit(box)
+        inp.setObjectName("logSearchInput")
+        inp.setPlaceholderText("搜索日志")
+        inp.setToolTip("仅搜索当前显示的日志\nEnter 下一个 / Shift+Enter 上一个 / Esc 关闭")
+        inp.setFixedHeight(26)
+        inp.setMinimumWidth(120)
+        inp.textChanged.connect(self._on_search_text_changed)
+        inp.installEventFilter(self)
+        lay.addWidget(inp, 1)
+        self._search_input = inp
+
+        count = QLabel("0/0", box)
+        count.setObjectName("logSearchCount")
+        count.setAlignment(Qt.AlignCenter)
+        count.setMinimumWidth(40)
+        lay.addWidget(count)
+        self._search_count = count
+
+        self._btn_prev = self._make_nav_button(box, "up", "上一个（Shift+Enter）",
+                                               lambda: self._step_match(-1))
+        self._btn_next = self._make_nav_button(box, "down", "下一个（Enter）",
+                                               lambda: self._step_match(1))
+        lay.addWidget(self._btn_prev)
+        lay.addWidget(self._btn_next)
+        self._update_search_count()
+
+    def _make_nav_button(self, parent, kind, tip, slot):
+        btn = QPushButton(parent)
+        btn.setObjectName("logSearchNav")
+        btn.setFixedSize(26, 26)
+        btn.setIcon(QIcon(_search_bar_pixmap(kind)))
+        btn.setIconSize(QSize(16, 16))
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)   # 点完仍停留在输入框里继续打字
+        btn.clicked.connect(slot)
+        return btn
+
+    # ---------- 浮动控件定位 ----------
+    def _relayout_overlays(self):
+        if not hasattr(self, "_btn_jump"):
+            return
+        # 右侧让开纵向滚动条，避免压住滚动条
+        right = self.width() - self.verticalScrollBar().width() - self.OVERLAY_MARGIN
+        btn = self._btn_jump
+        btn.move(max(right - btn.width(), 0),
+                 max(self.height() - btn.height() - self.OVERLAY_MARGIN - 2, 0))
+        box = self._search_bar
+        box.move(max(right - box.width(), 0), self.OVERLAY_MARGIN)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout_overlays()
+
+    # ---------- 回到底部按钮 ----------
+    def _on_scroll_range_changed(self, _minimum, _maximum):
+        self._update_jump_button()
+        self._relayout_overlays()
+
+    def _update_jump_button(self):
+        bar = self.verticalScrollBar()
+        show = (bar.maximum() - bar.value()) > self.FOLLOW_TOLERANCE
+        # isHidden 只反映显式隐藏状态，不受父窗口尚未显示影响
+        if show == self._btn_jump.isHidden():
+            self._btn_jump.setVisible(show)
+        if show:
+            self._relayout_overlays()
+            self._btn_jump.raise_()
+
+    def _scroll_to_bottom(self):
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ---------- 日志追加 / 裁剪 ----------
     def append(self, text):
         bar = self.verticalScrollBar()
         doc = self.document()
@@ -185,7 +372,7 @@ class LogView(QTextEdit):
 
         # 清旧行前记一下文档高度，用于换算视图该往上挪多少
         height_before_trim = doc.size().height() if not following else 0
-        self._trim()
+        trimmed = self._trim()
 
         if following:
             bar.setValue(bar.maximum())
@@ -194,17 +381,164 @@ class LogView(QTextEdit):
             removed = max(height_before_trim - doc.size().height(), 0)
             bar.setValue(max(int(keep - removed), 0))
 
+        self._update_jump_button()
+        if trimmed and self._search_text:
+            # 裁剪后所有匹配位置前移，立即重算并保持当前序号，不等防抖
+            self._run_search(self._search_text, keep_index=True, scroll=False)
+
     def _trim(self):
         doc = self.document()
         extra = doc.blockCount() - (self.MAX_BLOCKS + self.TRIM_BATCH)
         if extra < 0:
-            return
+            return False
         # 一次裁掉攒下的全部超额 + 一个批次，裁剪后回到 MAX_BLOCKS
         remove_count = doc.blockCount() - self.MAX_BLOCKS
         cursor = QTextCursor(doc)      # 用独立游标，避免破坏用户正在拖选的文本
         cursor.movePosition(QTextCursor.Start)
         cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, remove_count)
         cursor.removeSelectedText()
+        return True
+
+    def clear(self):
+        super().clear()
+        if self._search_text:
+            self._run_search(self._search_text, keep_index=False, scroll=False)
+
+    # ---------- 搜索 ----------
+    def _open_search(self):
+        self._search_bar.show()
+        self._relayout_overlays()
+        self._search_bar.raise_()
+        # 关闭时保留了关键词：重新打开直接恢复高亮和计数
+        if self._search_input.text():
+            self._run_search(self._search_input.text())
+        self._search_input.setFocus(Qt.ShortcutFocusReason)
+        self._search_input.selectAll()
+
+    def _close_search(self):
+        self._search_timer.stop()
+        self._search_bar.hide()
+        self._search_text = ""
+        self._matches = []
+        self._match_index = -1
+        self.setExtraSelections([])
+        self.setFocus(Qt.OtherFocusReason)
+
+    def _on_search_text_changed(self, text):
+        self._search_timer.stop()
+        self._run_search(text)
+
+    def _on_contents_changed(self):
+        # 搜索打开时日志仍在追加：只刷新匹配，不自动滚动
+        if self._search_bar.isHidden() or not self._search_text:
+            return
+        if not self._search_timer.isActive():
+            self._search_timer.start()
+
+    def _refresh_search_after_doc_change(self):
+        if self._search_text:
+            self._run_search(self._search_text, keep_index=True, scroll=False)
+
+    def _find_matches(self, keyword):
+        matches = []
+        if not keyword:
+            return matches
+        doc = self.document()
+        pattern = QRegularExpression(QRegularExpression.escape(keyword),
+                                     QRegularExpression.CaseInsensitiveOption)
+        cursor = QTextCursor(doc)
+        while True:
+            cursor = doc.find(pattern, cursor)
+            if cursor.isNull():
+                break
+            start, end = cursor.selectionStart(), cursor.selectionEnd()
+            if end <= start:
+                break
+            matches.append((start, end))
+        return matches
+
+    def _run_search(self, keyword, keep_index=False, scroll=True):
+        self._search_timer.stop()
+        self._search_text = keyword
+        matches = self._find_matches(keyword)
+        self._matches = matches
+        if matches:
+            if keep_index and self._match_index >= 0:
+                self._match_index = min(self._match_index, len(matches) - 1)
+            else:
+                self._match_index = 0
+        else:
+            self._match_index = -1
+        self._paint_matches()
+        self._update_search_count()
+        if scroll and self._match_index >= 0:
+            self._scroll_to_match()
+
+    def _paint_matches(self):
+        selections = []
+        if self._matches:
+            normal = QTextCharFormat()
+            normal.setBackground(QColor("#FFF3B0"))
+            current = QTextCharFormat()
+            current.setBackground(QColor("#FFB84D"))
+            current.setForeground(QColor(COLOR_TEXT))
+            doc = self.document()
+            limit = doc.characterCount() - 1
+            for i, (start, end) in enumerate(self._matches):
+                sel = QTextEdit.ExtraSelection()
+                sel.cursor = QTextCursor(doc)
+                sel.cursor.setPosition(min(start, limit))
+                sel.cursor.setPosition(min(end, limit), QTextCursor.KeepAnchor)
+                sel.format = current if i == self._match_index else normal
+                selections.append(sel)
+        self.setExtraSelections(selections)
+
+    def _update_search_count(self):
+        total = len(self._matches)
+        if total and 0 <= self._match_index < total:
+            self._search_count.setText(f"{self._match_index + 1}/{total}")
+        else:
+            self._search_count.setText("0/0")
+        enabled = total > 0
+        self._btn_prev.setEnabled(enabled)
+        self._btn_next.setEnabled(enabled)
+
+    def _scroll_to_match(self):
+        if not (0 <= self._match_index < len(self._matches)):
+            return
+        start, _end = self._matches[self._match_index]
+        doc = self.document()
+        cursor = QTextCursor(doc)
+        cursor.setPosition(min(start, doc.characterCount() - 1))
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+
+    def _step_match(self, delta):
+        if not self._matches:
+            return
+        self._match_index = (self._match_index + delta) % len(self._matches)
+        self._paint_matches()
+        self._update_search_count()
+        self._scroll_to_match()
+
+    # ---------- 键盘 ----------
+    def eventFilter(self, obj, event):
+        if obj is self._search_input and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                self._close_search()
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._step_match(-1 if event.modifiers() & Qt.ShiftModifier else 1)
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        # 焦点落在日志正文上时 Esc 也关闭搜索条
+        if event.key() == Qt.Key_Escape and not self._search_bar.isHidden():
+            self._close_search()
+            return
+        super().keyPressEvent(event)
 
 
 # ==========================================
@@ -466,6 +800,61 @@ QPushButton#dangerButton:disabled {
     background-color: #E8EDF4;
     border-color: #E1E7F0;
     color: #A8B0BE;
+}
+
+/* ---------- 日志框浮动控件 ---------- */
+QPushButton#logJumpBtn {
+    background-color: $card;
+    border: 1px solid $border;
+    border-radius: 18px;
+    padding: 0px;
+    min-width: 0px;
+    min-height: 0px;
+}
+QPushButton#logJumpBtn:hover {
+    background-color: #F3F9FE;
+    border-color: $border_hover;
+}
+QPushButton#logJumpBtn:pressed {
+    background-color: #E1F1FB;
+    border-color: $accent;
+}
+QFrame#logSearchBar {
+    background-color: $card;
+    border: 1px solid $border;
+    border-radius: 10px;
+}
+QLineEdit#logSearchInput {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px 2px;
+    min-height: 20px;
+}
+QLineEdit#logSearchInput:focus {
+    border: none;
+}
+QLabel#logSearchCount {
+    color: $muted;
+    font-size: 12px;
+}
+QPushButton#logSearchNav {
+    background: transparent;
+    border: none;
+    border-radius: $rs;
+    padding: 0px;
+    min-width: 0px;
+    min-height: 0px;
+}
+QPushButton#logSearchNav:hover {
+    background-color: #EAF3FC;
+    border: none;
+}
+QPushButton#logSearchNav:pressed {
+    background-color: #DCEBFA;
+}
+QPushButton#logSearchNav:disabled {
+    background: transparent;
 }
 
 /* ---------- 列表 / 文本 / 表格 ---------- */
@@ -757,7 +1146,7 @@ class MainWindow(QMainWindow):
         self._duration_token = 0
         self._duration_workers = set()
         self._pending_duration_path = ""
-        self._track_plan = None       # 轨道管理：当前文件的保留方案
+        self._track_plans = {}        # 轨道管理：norm_key -> 各文件保留方案（支持多文件批量）
         self._closing = False         # 关闭流程中，避免收尾弹窗打断退出
         self._quit_requested = False  # 托盘「退出」才真正结束进程，其它关闭一律最小化
         self._system_shutdown = False # 系统关机 / 注销，放行退出，不做拦截
@@ -775,6 +1164,7 @@ class MainWindow(QMainWindow):
         self._cache_meta = {}         # 源文件 -> (size, mtime)，校验缓存对应的源文件是否被替换
         self._concat_temp_files = set()  # 合并模式的临时列表文件，结束后清理
         self._hdr_hw_files = []       # 本轮 HDR 且硬编的文件（跑完在日志里提示一次）
+        self._skip_notes = []         # 本轮跳过说明（杜比视界、轨道配置失效等），写进日志
         self._crf_by_mode = {}        # 各模式上次使用的 CRF 值
         self._crf_mode_key = None
         self.kf_worker = None
@@ -1345,13 +1735,46 @@ class MainWindow(QMainWindow):
             self.btn_track.setToolTip("请先在列表里只选中一个文件")
             return
 
-        plan = self._track_plan
-        if plan and norm_key(plan["path"]) == norm_key(selected[0].text()):
+        key = norm_key(selected[0].text())
+        configured = len(self._track_plans)
+        if key in self._track_plans:
             self.btn_track.setText("轨道管理…（已配置）")
-            self.btn_track.setToolTip("已配置保留方案，改完记得点「开始批量处理」")
+            tip = "已配置保留方案，改完记得点「开始批量处理」"
         else:
             self.btn_track.setText("轨道管理…")
-            self.btn_track.setToolTip("选择要保留的音轨 / 字幕轨")
+            tip = "选择要保留的音轨 / 字幕轨"
+        if configured:
+            tip += "\n本列表已配置 {} 个文件，点「开始批量处理」会一起执行".format(configured)
+        self.btn_track.setToolTip(tip)
+
+    def _file_item(self, path):
+        """按路径在文件列表里找到对应条目（找不到返回 None）"""
+        key = norm_key(path)
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            if norm_key(item.text()) == key:
+                return item
+        return None
+
+    def _mark_track_item(self, item):
+        """刷新列表项的轨道配置标记（不改 item.text()，列表文本就是文件路径）"""
+        if item is None:
+            return
+        path = item.text()
+        plan = self._track_plans.get(norm_key(path))
+        if not plan:
+            item.setData(Qt.UserRole, None)
+            item.setData(Qt.BackgroundRole, None)
+            item.setToolTip("")
+            return
+        summary = "已配置轨道管理：保留 {} 条轨道（音频 {} / 字幕 {}）".format(
+            len(plan.get("keep") or []),
+            len(plan.get("keep_audio") or []),
+            len(plan.get("keep_sub") or []),
+        )
+        item.setData(Qt.UserRole, summary)
+        item.setData(Qt.BackgroundRole, QColor("#E6F2FB"))
+        item.setToolTip(path + "\n" + summary)
 
     def open_track_dialog(self):
         selected = self.file_list.selectedItems()
@@ -1362,10 +1785,14 @@ class MainWindow(QMainWindow):
         file_path = selected[0].text()
         dlg = TrackDialog(self, file_path, self.ffprobe_path)
         if dlg.exec_() == QDialog.Accepted and dlg.plan:
-            self._track_plan = dlg.plan
+            key = norm_key(file_path)
+            self._track_plans[key] = dlg.plan
+            item = self._file_item(file_path)
+            self._mark_track_item(item)
             self.log_text.append(
                 f"🎛 轨道管理：{os.path.basename(file_path)} 已配置保留 "
-                f"{len(dlg.plan['keep'])} 条轨道，点击「开始批量处理」执行无编码重封装。"
+                f"{len(dlg.plan['keep'])} 条轨道（本列表共 {len(self._track_plans)} 个已配置），"
+                "点击「开始批量处理」执行无编码重封装。"
             )
             self._update_track_button_state()
 
@@ -1565,6 +1992,7 @@ class MainWindow(QMainWindow):
             ):
                 cache.pop(key, None)
             self._smart_vfr.discard(key)
+            self._track_plans.pop(key, None)
             planned = self._planned_outputs.pop(key, None)
             if planned:
                 self._output_notes.pop(norm_key(planned), None)
@@ -1583,8 +2011,7 @@ class MainWindow(QMainWindow):
             ):
                 cache.pop(key, None)
             self._smart_vfr.discard(key)
-            if self._track_plan and norm_key(self._track_plan.get("path", "")) == key:
-                self._track_plan = None
+            self._track_plans.pop(key, None)
 
     def remove_selected(self):
         items = list(self.file_list.selectedItems())
@@ -1615,7 +2042,7 @@ class MainWindow(QMainWindow):
         self._kf_align.clear()
         self._planned_outputs.clear()
         self._output_notes.clear()
-        self._track_plan = None
+        self._track_plans.clear()
         self._reset_smart_state()
         self._update_track_button_state()
         self._refresh_ui_state()
@@ -1637,64 +2064,73 @@ class MainWindow(QMainWindow):
             self.edit_out_dir.setText(dir_path)
 
     def _build_track_tasks(self, suffix):
-        """轨道管理：只为当前选中的单个文件生成一条无编码重封装命令"""
-        selected = self.file_list.selectedItems()
-        if len(selected) != 1:
-            QMessageBox.warning(self, "提示", "轨道管理只处理单个文件，请先在列表里只选中一个文件。")
-            return []
-
-        input_file = selected[0].text()
-        plan = self._track_plan
-        if not plan:
+        """轨道管理：为列表里所有已配置保留方案的文件生成无编码重封装命令"""
+        if not self._track_plans:
             QMessageBox.warning(self, "提示", "请先点击「轨道管理…」选择要保留的轨道。")
             return []
 
-        if norm_key(plan["path"]) != norm_key(input_file):
-            QMessageBox.warning(
-                self, "提示", "轨道配置与当前选中的文件不一致，请重新点击「轨道管理…」。"
-            )
+        manual_out = self.edit_out_dir.text().strip()
+        if not self.check_same_dir.isChecked() and not manual_out:
+            QMessageBox.warning(self, "错误", "请选择输出目录！")
             return []
 
-        # 配置后源文件被替换/改动时，流索引可能已经变了，必须重新配置
-        try:
-            if (os.path.getsize(input_file) != plan["size"]
-                    or os.path.getmtime(input_file) != plan["mtime"]):
-                QMessageBox.warning(
-                    self, "文件已变化", "源文件在配置轨道后被修改，请重新点击「轨道管理…」。"
+        tasks = []
+        unconfigured = []
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            input_file = item.text()
+            key = norm_key(input_file)
+            plan = self._track_plans.get(key)
+            if not plan:
+                unconfigured.append(os.path.basename(input_file))
+                continue
+
+            # 配置后源文件被替换/改动时流索引可能已经变了：只跳过这一个，不拖累其它文件
+            try:
+                if (os.path.getsize(input_file) != plan["size"]
+                        or os.path.getmtime(input_file) != plan["mtime"]):
+                    self._track_plans.pop(key, None)
+                    self._mark_track_item(item)
+                    self._skip_notes.append(
+                        "⚠️ {}：源文件在配置轨道后被修改，配置已失效，已跳过（请重新配置）".format(
+                            os.path.basename(input_file))
+                    )
+                    continue
+            except OSError:
+                self._skip_notes.append(
+                    "⚠️ {}：源文件无法访问，已跳过".format(os.path.basename(input_file))
                 )
-                return []
-        except OSError:
-            QMessageBox.warning(self, "提示", "源文件无法访问，请检查文件是否还在。")
-            return []
+                continue
 
-        base_name, ext = os.path.splitext(os.path.basename(input_file))
+            base_name, ext = os.path.splitext(os.path.basename(input_file))
+            if self.check_same_dir.isChecked():
+                out_dir = os.path.dirname(input_file)
+            else:
+                out_dir = manual_out
+            output_file = os.path.normpath(os.path.join(out_dir, f"{base_name}{suffix}{ext}"))
 
-        if self.check_same_dir.isChecked():
-            out_dir = os.path.dirname(input_file)
-        else:
-            out_dir = self.edit_out_dir.text().strip()
-            if not out_dir:
-                QMessageBox.warning(self, "错误", "请选择输出目录！")
-                return []
+            cmd = [self.ffmpeg_path, "-y", "-i", input_file]
+            for idx in plan["keep"]:
+                cmd.extend(["-map", f"0:{idx}"])
+            # MKV 的字体等附件（ASS 字幕依赖）跟着一起保留
+            if ext.lower() == ".mkv":
+                cmd.extend(["-map", "0:t?"])
+            cmd.extend(["-c", "copy", "-map_chapters", "0", "-map_metadata", "0"])
+            if plan.get("fix_default_audio"):
+                cmd.extend(["-disposition:a:0", "default"])
+            if plan.get("fix_default_sub"):
+                cmd.extend(["-disposition:s:0", "default"])
+            if ext.lower() in (".mp4", ".m4v", ".mov"):
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.append(output_file)
+            tasks.append((cmd, output_file))
 
-        output_file = os.path.normpath(os.path.join(out_dir, f"{base_name}{suffix}{ext}"))
-
-        cmd = [self.ffmpeg_path, "-y", "-i", input_file]
-        for idx in plan["keep"]:
-            cmd.extend(["-map", f"0:{idx}"])
-        # MKV 的字体等附件（ASS 字幕依赖）跟着一起保留
-        if ext.lower() == ".mkv":
-            cmd.extend(["-map", "0:t?"])
-        cmd.extend(["-c", "copy", "-map_chapters", "0", "-map_metadata", "0"])
-        if plan.get("fix_default_audio"):
-            cmd.extend(["-disposition:a:0", "default"])
-        if plan.get("fix_default_sub"):
-            cmd.extend(["-disposition:s:0", "default"])
-        if ext.lower() in (".mp4", ".m4v", ".mov"):
-            cmd.extend(["-movflags", "+faststart"])
-        cmd.append(output_file)
-
-        return [(cmd, output_file)]
+        if unconfigured:
+            names = "、".join(unconfigured[:5])
+            if len(unconfigured) > 5:
+                names += " 等 {} 个".format(len(unconfigured))
+            self._skip_notes.append("ℹ️ 未配置轨道方案，未参与本次处理：{}".format(names))
+        return tasks
 
     # ---------- 时间输入 ----------
     def _apply_time_validator(self, edit):
@@ -1870,6 +2306,21 @@ class MainWindow(QMainWindow):
         else:
             self.log_text.append("🎨 检测完成：全部为 SDR，按常规 8bit 输出")
 
+        # 杜比视界重编码会丢失杜比效果：这里先汇总提示，生成任务时再逐个跳过
+        dovi_names = []
+        if self.hdr_worker is not None:
+            for path in self.hdr_worker.files:
+                if is_dovi(results.get(norm_key(path))):
+                    dovi_names.append(os.path.basename(path))
+        if dovi_names:
+            self.log_text.append(
+                "🚫 检测到 {} 个杜比视界文件，重编码会丢失杜比效果，已跳过：".format(len(dovi_names))
+            )
+            for name in dovi_names[:8]:
+                self.log_text.append("   • " + name)
+            if len(dovi_names) > 8:
+                self.log_text.append("   … 另有 {} 个".format(len(dovi_names) - 8))
+
         # 探完自动继续生成任务并开跑；保留这段探测日志，不要被清屏冲掉
         self._hdr_just_scanned = True
         self.start_processing()
@@ -2038,6 +2489,14 @@ class MainWindow(QMainWindow):
                 os.path.join(out_dir, f"{base_name}{suffix}{out_ext}")
             )
             hdr = self._hdr_of(input_file)
+            if is_dovi(hdr):
+                # 防御：bpp 检测已排除杜比视界，万一列表被改动也不让它进压缩
+                self._skip_notes.append(
+                    "🚫 {}：{}，重编码会丢失杜比效果，已跳过".format(
+                        os.path.basename(input_file), dovi_label(hdr)
+                    )
+                )
+                continue
             self._note_hdr_hw(input_file, hdr)
             cmd = [self.ffmpeg_path, "-y", "-i", input_file]
             stream_args, sub_notes = self._compression_stream_args(input_file, out_ext)
@@ -2073,6 +2532,7 @@ class MainWindow(QMainWindow):
         self._output_notes = {}
         self._hdr_hw_files = []
         self._container_notes = []
+        self._skip_notes = []
         tasks = self._build_tasks()
         if not tasks:
             self._cleanup_temp_files()
@@ -2202,6 +2662,18 @@ class MainWindow(QMainWindow):
         # ============ 常规模式：逐个文件处理 ============
         for i in range(self.file_list.count()):
             input_file = self.file_list.item(i).text()
+
+            # 杜比视界：重编码会丢失 DOVI 配置与动态元数据，直接跳过不生成任务
+            if mode_key in ("compress", "rotate"):
+                hdr = self._hdr_of(input_file)
+                if is_dovi(hdr):
+                    self._skip_notes.append(
+                        "🚫 {}：{}，重编码会丢失杜比效果，已跳过".format(
+                            os.path.basename(input_file), dovi_label(hdr)
+                        )
+                    )
+                    continue
+
             base_name, ext = os.path.splitext(os.path.basename(input_file))
 
             # 确定输出目录
@@ -2467,6 +2939,9 @@ class MainWindow(QMainWindow):
 
         tasks = self.generate_tasks()
         if not tasks:
+            # 全部被跳过（例如都是杜比视界）时把原因写进日志，不让界面无声结束
+            for note in self._skip_notes:
+                self.log_text.append(note)
             return
 
         # 输出文件已存在时先确认：-y 会直接覆盖，不提示容易把上一批成品吃掉
@@ -2511,6 +2986,8 @@ class MainWindow(QMainWindow):
         for note in self._run_notes:
             self.log_text.append(note)
         for note in self._container_notes:
+            self.log_text.append(note)
+        for note in self._skip_notes:
             self.log_text.append(note)
         if self._hdr_hw_files:
             self.log_text.append(
@@ -2618,6 +3095,7 @@ class MainWindow(QMainWindow):
             return
 
         skipped = sum(1 for r in results if r["verdict"] == "skip")
+        dovi_n = sum(1 for r in results if r["verdict"] == "dovi")
         trialed = sum(1 for r in results if r.get("trial") and r["trial"].get("ok"))
 
         # 记下哪些文件是 VFR，压缩时对它们保留原始时间戳
@@ -2625,6 +3103,11 @@ class MainWindow(QMainWindow):
 
         self.file_list.clear()
         self._add_files_to_list(chosen)
+        # 列表已被筛选结果替换，不在新列表里的轨道配置一并清掉
+        chosen_keys = {norm_key(path) for path in chosen}
+        for key in list(self._track_plans):
+            if key not in chosen_keys:
+                self._track_plans.pop(key, None)
         self._smart_scanned = True
         self._smart_vfr = vfr_paths
         # 音轨兼容结果同样来自刚才那次 ffprobe，压缩时直接据此决定 MP4 / MKV
@@ -2634,9 +3117,10 @@ class MainWindow(QMainWindow):
             )
             for r in results
         })
+        dovi_part = "，杜比视界 {} 个".format(dovi_n) if dovi_n else ""
         self.log_text.append(
-            "✅ 已用 {} 个文件替换列表（跳过 {} 个，源文件保持原位），"
-            "点击「开始批量处理」开始压缩。".format(len(chosen), skipped)
+            "✅ 已用 {} 个文件替换列表（跳过 {} 个{}，源文件保持原位），"
+            "点击「开始批量处理」开始压缩。".format(len(chosen), skipped, dovi_part)
         )
         if trialed:
             self.log_text.append("🧪 其中 {} 个文件做过抽样试压，结果见上方清单。".format(trialed))
@@ -2645,19 +3129,23 @@ class MainWindow(QMainWindow):
         ok = [r for r in results if r["verdict"] == "ok"]
         review = [r for r in results if r["verdict"] == "review"]
         vfr = [r for r in results if r["verdict"] == "vfr"]
+        dovi = [r for r in results if r["verdict"] == "dovi"]
         skip = [r for r in results if r["verdict"] == "skip"]
         error = [r for r in results if r["verdict"] == "error"]
 
         self.log_text.append(
-            "\n📋 bpp 检测完成：共 {} 个 ｜ 可压 {} ｜ 边缘 {} ｜ 待试压 {} ｜ 跳过 {} ｜ 失败 {}".format(
-                len(results), len(ok), len(review), len(vfr), len(skip), len(error)
+            "\n📋 bpp 检测完成：共 {} 个 ｜ 可压 {} ｜ 边缘 {} ｜ 待试压 {} ｜ 跳过 {} ｜ 杜比视界 {} ｜ 失败 {}".format(
+                len(results), len(ok), len(review), len(vfr), len(skip),
+                len(dovi), len(error)
             )
         )
 
         def fmt(r):
             if r["ok"]:
                 tag = "  [VFR]" if r.get("vfr") else ""
-                if (r.get("hdr") or {}).get("hdr"):
+                if r["verdict"] == "dovi":
+                    tag += "  [{} → 跳过]".format(dovi_label(r.get("hdr") or {}))
+                elif (r.get("hdr") or {}).get("hdr"):
                     tag += "  [{}]".format(r["hdr"].get("label", "HDR"))
                 if r.get("audio_bad"):
                     tag += "  [音轨 {} → 改输出 MKV]".format("、".join(r["audio_bad"]))
@@ -2672,6 +3160,7 @@ class MainWindow(QMainWindow):
         for title, group in (
             ("✅ 可压", ok), ("⚠️ 边缘", review),
             ("🔬 待试压（VFR，bpp 仅供参考）", vfr),
+            ("🚫 杜比视界（重编码会丢失杜比效果，已跳过）", dovi),
             ("⏭ 跳过", skip), ("❌ 失败", error),
         ):
             if not group:

@@ -295,6 +295,80 @@ HDR_TRANSFER_LABEL = {
     "arib-std-b67": "HLG",
 }
 
+# ---- Dolby Vision（DOVI）检测 ----
+# 重编码链路（libx265 / hevc_nvenc / hevc_qsv）没有保留 DOVI 配置与 RPU 的通道，
+# 重编码会静默丢掉杜比效果，所以检测到就跳过，不再按普通 HDR 去重编。
+DOVI_CODEC_TAGS = {"dvhe", "dvh1", "dva1", "dvav", "dav1"}
+DOVI_COMPAT_LABELS = {
+    1: "兼容 HDR10",
+    2: "兼容 SDR",
+    4: "兼容 HLG",
+}
+
+
+def _opt_int(value):
+    """可缺失的整数字段：解析不了返回 None（区分于合法的 0）"""
+    if value is None:
+        return None
+    try:
+        return int(float(str(value).split("/", 1)[0]))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_dovi(stream):
+    """从 ffprobe 的视频流字典里识别 Dolby Vision
+
+    MP4 / MOV 的 DOVI 配置在流级 side_data_list（dvcC / dvvC 盒）；老容器会
+    用 dvhe / dvh1 之类的 codec tag 标记。两者任一命中即视为含杜比效果。
+    """
+    info = {
+        "detected": False,
+        "profile": None,
+        "level": None,
+        "rpu": False,
+        "el": False,
+        "compat": None,
+    }
+    stream = stream or {}
+    for side in stream.get("side_data_list") or []:
+        kind = str(side.get("side_data_type") or "")
+        if "dovi" not in kind.lower():
+            continue
+        info["detected"] = True
+        info["profile"] = _opt_int(side.get("dv_profile"))
+        info["level"] = _opt_int(side.get("dv_level"))
+        info["rpu"] = bool(_side_num(side.get("rpu_present_flag")))
+        info["el"] = bool(_side_num(side.get("el_present_flag")))
+        info["compat"] = _opt_int(side.get("dv_bl_signal_compatibility_id"))
+        break
+    tag = str(stream.get("codec_tag_string") or "").strip().lower()
+    if tag in DOVI_CODEC_TAGS:
+        info["detected"] = True
+    return info
+
+
+def is_dovi(hdr_info):
+    """hdr 信息里是否带 Dolby Vision 标记"""
+    return bool(((hdr_info or {}).get("dovi") or {}).get("detected"))
+
+
+def dovi_label(hdr_info):
+    """DOVI 的可读描述，如 Dolby Vision P8（兼容 HLG）；不是 DOVI 返回空串"""
+    if not is_dovi(hdr_info):
+        return ""
+    dovi = hdr_info["dovi"]
+    label = "Dolby Vision"
+    profile = dovi.get("profile")
+    if profile is not None:
+        label += " P{}".format(profile)
+    compat = dovi.get("compat")
+    if compat in DOVI_COMPAT_LABELS:
+        label += "（{}）".format(DOVI_COMPAT_LABELS[compat])
+    elif compat == 0:
+        label += "（无兼容层）"
+    return label
+
 
 def pix_fmt_depth(pix_fmt):
     """从像素格式推断位深，认不出来的按 8bit 处理"""
@@ -346,6 +420,8 @@ def parse_hdr(stream):
         "master_display": "",
         "max_cll": None,
         "max_fall": None,
+        # DOVI 独立于 HDR 判定：即使色彩标记不全，也要能识别出杜比视界
+        "dovi": parse_dovi(stream),
     }
 
     if not (transfer in HDR_TRANSFERS or (primaries == "bt2020" and depth >= 10)):

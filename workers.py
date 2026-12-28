@@ -21,7 +21,7 @@ from ffmpeg_core import (
     file_meta, inspect_streams, probe_stream_info, parse_hdr, even_pad_filter,
     subtitle_codec_allowed, parse_frame_rate, is_progress_line, seconds_to_hms,
     normalize_progress_line, smart_thresholds, supports_fps_mode, is_vfr,
-    reveal_in_explorer,
+    reveal_in_explorer, is_dovi, dovi_label,
     is_crash_code, describe_return_code, CRASH_RETRY_TIMES, CRASH_RETRY_DELAY,
     TASK_INTERVAL, SMART_BPP_SKIP, SMART_BPP_REVIEW, SMART_TRIAL_SECONDS,
     SMART_TRIAL_POINTS, SMART_TRIAL_SAVING, _FPS_MODE_SUPPORT,
@@ -1183,7 +1183,10 @@ class SmartScanWorker(QThread):
 
         bpp = vbitrate / (width * height * fps)
         factor, skip, review = smart_thresholds(item["codec"], item["encoder"])
-        if vfr and bpp < review:
+        if is_dovi(hdr):
+            # 杜比视界重编码会丢掉 DOVI 配置与 RPU，不管 bpp 多少一律跳过
+            verdict = "dovi"
+        elif vfr and bpp < review:
             # VFR 的 bpp 不可靠（帧率口径不一致 + 帧间冗余高），交给试压判断
             verdict = "vfr"
         elif bpp < skip:
@@ -1457,6 +1460,10 @@ class HDRScanWorker(QThread):
     @staticmethod
     def _fmt(path, info):
         name = os.path.basename(path)
+        if is_dovi(info):
+            return "  • {}：{} → 跳过（重编码会丢失杜比效果）".format(
+                name, dovi_label(info)
+            )
         if info.get("hdr"):
             tag = "（含亮度元数据）" if info.get("master_display") else ""
             return "  • {}：{}（源 {}bit）→ 10bit{}".format(
@@ -1676,13 +1683,13 @@ class SmartScanDialog(QDialog):
 
     VERDICT_TEXT = {
         "ok": "可压", "review": "边缘", "vfr": "待试压",
-        "skip": "跳过", "error": "检测失败",
+        "dovi": "杜比视界", "skip": "跳过", "error": "检测失败",
     }
     VERDICT_COLOR = {
         "ok": "#1D9E75", "review": "#BA7517", "vfr": "#7A5AF8",
-        "skip": "#888780", "error": "#A32D2D",
+        "dovi": "#C2410C", "skip": "#888780", "error": "#A32D2D",
     }
-    ORDER = {"ok": 0, "review": 1, "vfr": 2, "skip": 3, "error": 4}
+    ORDER = {"ok": 0, "review": 1, "vfr": 2, "dovi": 3, "skip": 4, "error": 5}
 
     def __init__(self, results, parent=None, ffmpeg_path=None, ffprobe_path=None,
                  crf=22, log_sink=None, video_params=None, encoder_label=None,
@@ -1717,9 +1724,10 @@ class SmartScanDialog(QDialog):
         outer.setSpacing(8)
 
         title = QLabel(
-            "共检测 {} 个文件：可压 {} ｜ 边缘 {} ｜ 待试压 {} ｜ 跳过 {} ｜ 失败 {}".format(
+            "共检测 {} 个文件：可压 {} ｜ 边缘 {} ｜ 待试压 {} ｜ 跳过 {} ｜ 杜比视界 {} ｜ 失败 {}".format(
                 len(results), self._count("ok"), self._count("review"),
-                self._count("vfr"), self._count("skip"), self._count("error"),
+                self._count("vfr"), self._count("skip"), self._count("dovi"),
+                self._count("error"),
             )
         )
         title.setStyleSheet("font-weight: bold;")
@@ -1730,6 +1738,7 @@ class SmartScanDialog(QDialog):
             "跳过阈值按编码器折算：H.264 < {:.3f}、HEVC < {:.3f}、AV1 < {:.3f}；"
             "边缘区为阈值至 {:.3f}（H.264）。\n"
             "VFR（可变帧率）视频的 bpp 参考性较差，会标为「待试压」；勾选后点「试压」可实测压缩比。\n"
+            "杜比视界（Dolby Vision）视频重编码会丢失杜比效果，统一标为「杜比视界」并跳过。\n"
             "在任意文件行上点右键，可直接打开该文件或定位到它所在的文件夹。".format(
                 SMART_BPP_SKIP, SMART_BPP_SKIP * 1.10,
                 SMART_BPP_SKIP * 1.15, SMART_BPP_REVIEW,
@@ -1769,9 +1778,12 @@ class SmartScanDialog(QDialog):
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("显示："))
         self.combo_filter = QComboBox()
-        self.combo_filter.addItems(
-            ["全部", "仅建议压缩", "仅边缘", "仅待试压", "仅跳过", "仅检测失败"]
-        )
+        for text, verdict in (
+            ("全部", None), ("仅建议压缩", "ok"), ("仅边缘", "review"),
+            ("仅待试压", "vfr"), ("仅杜比视界", "dovi"), ("仅跳过", "skip"),
+            ("仅检测失败", "error"),
+        ):
+            self.combo_filter.addItem(text, verdict)
         self.combo_filter.currentIndexChanged.connect(self._apply_filter)
         filter_row.addWidget(self.combo_filter)
         filter_row.addStretch()
@@ -1828,7 +1840,8 @@ class SmartScanDialog(QDialog):
         # Qt 会把同行文本按单行截断（路径显示不全），改用控件可以两者兼得
         check = QCheckBox()
         check.setChecked(bool(r["ok"]) and r["verdict"] == "ok")
-        check.setEnabled(bool(r["ok"]))
+        # 杜比视界会被直接跳过，不允许手动勾选
+        check.setEnabled(bool(r["ok"]) and r["verdict"] != "dovi")
         check.stateChanged.connect(self._update_count)
         holder = QWidget()
         holder_layout = QHBoxLayout(holder)
@@ -1849,12 +1862,18 @@ class SmartScanDialog(QDialog):
             )
             if r.get("vfr"):
                 tech += " · VFR"
-            if (r.get("hdr") or {}).get("hdr"):
+            if r["verdict"] == "dovi":
+                tech += " · DOVI"
+            elif (r.get("hdr") or {}).get("hdr"):
                 tech += " · HDR"
             if r["verdict"] == "review":
                 note = "阈值区间 {:.3f}–{:.3f}，可手动勾选".format(r["skip"], r["review"])
             elif r["verdict"] == "vfr":
                 note = "VFR 帧率不稳，bpp 仅供参考"
+            elif r["verdict"] == "dovi":
+                note = "{}，重编码会丢失杜比效果，已跳过".format(
+                    dovi_label(r.get("hdr") or {})
+                )
             elif r["verdict"] == "skip":
                 note = "低于 {:.3f}，压缩收益小".format(r["skip"])
             else:
@@ -1863,7 +1882,7 @@ class SmartScanDialog(QDialog):
             tech = "—"
             note = r["reason"]
         hdr_info = r.get("hdr") or {}
-        if hdr_info.get("hdr"):
+        if hdr_info.get("hdr") and r["verdict"] != "dovi":
             note = "{} 10bit · {}".format(hdr_info.get("label", "HDR"), note)
         self.table.setItem(row, 2, QTableWidgetItem(tech))
 
@@ -1938,22 +1957,26 @@ class SmartScanDialog(QDialog):
         return note
 
     def _apply_filter(self):
-        mode = self.combo_filter.currentIndex()
-        wanted = {0: None, 1: "ok", 2: "review", 3: "vfr", 4: "skip", 5: "error"}[mode]
+        wanted = self.combo_filter.currentData()
         for row, r in enumerate(self.results):
             self.table.setRowHidden(row, wanted is not None and r["verdict"] != wanted)
+
+    @staticmethod
+    def _selectable(r):
+        """可勾选 / 可试压的行：检测成功、且不是被强制跳过的杜比视界"""
+        return bool(r.get("ok")) and r.get("verdict") != "dovi"
 
     def _set_all(self, checked):
         """只处理当前筛选下可见的行，隐藏的不动"""
         for row, r in enumerate(self.results):
-            if not r["ok"] or self.table.isRowHidden(row):
+            if not self._selectable(r) or self.table.isRowHidden(row):
                 continue
             self.check_boxes[row].setChecked(checked)
         self._update_count()
 
     def _set_suggest(self):
         for row, r in enumerate(self.results):
-            if not r["ok"] or self.table.isRowHidden(row):
+            if not self._selectable(r) or self.table.isRowHidden(row):
                 continue
             self.check_boxes[row].setChecked(r["verdict"] == "ok")
         self._update_count()
@@ -1961,7 +1984,7 @@ class SmartScanDialog(QDialog):
     def selected_results(self):
         chosen = []
         for row, r in enumerate(self.results):
-            if r["ok"] and self.check_boxes[row].isChecked():
+            if self._selectable(r) and self.check_boxes[row].isChecked():
                 chosen.append(r)
         return chosen
 
@@ -1972,7 +1995,8 @@ class SmartScanDialog(QDialog):
         n = len(self.selected_results())
         hidden = sum(
             1 for row, r in enumerate(self.results)
-            if r["ok"] and self.check_boxes[row].isChecked() and self.table.isRowHidden(row)
+            if self._selectable(r) and self.check_boxes[row].isChecked()
+            and self.table.isRowHidden(row)
         )
         text = "已选 {} 个".format(n)
         if hidden:
@@ -1989,7 +2013,7 @@ class SmartScanDialog(QDialog):
         """试压对象 = 用户勾选的文件，未勾选的一律不动"""
         rows = []
         for row, r in enumerate(self.results):
-            if r["ok"] and not r.get("trial") and self.check_boxes[row].isChecked():
+            if self._selectable(r) and not r.get("trial") and self.check_boxes[row].isChecked():
                 rows.append(row)
         return rows
 
@@ -2055,7 +2079,7 @@ class SmartScanDialog(QDialog):
         self.combo_filter.setEnabled(not running)
         # 试压期间锁住勾选框，避免跑到一半改了对象导致数字对不上
         for row, cb in self.check_boxes.items():
-            cb.setEnabled(self.results[row]["ok"] and not running)
+            cb.setEnabled(self._selectable(self.results[row]) and not running)
         self.trial_bar.setVisible(running)
         self.lbl_trial.setVisible(running)
         if running:
