@@ -2489,14 +2489,6 @@ class MainWindow(QMainWindow):
                 os.path.join(out_dir, f"{base_name}{suffix}{out_ext}")
             )
             hdr = self._hdr_of(input_file)
-            if is_dovi(hdr):
-                # 防御：bpp 检测已排除杜比视界，万一列表被改动也不让它进压缩
-                self._skip_notes.append(
-                    "🚫 {}：{}，重编码会丢失杜比效果，已跳过".format(
-                        os.path.basename(input_file), dovi_label(hdr)
-                    )
-                )
-                continue
             self._note_hdr_hw(input_file, hdr)
             cmd = [self.ffmpeg_path, "-y", "-i", input_file]
             stream_args, sub_notes = self._compression_stream_args(input_file, out_ext)
@@ -3095,7 +3087,6 @@ class MainWindow(QMainWindow):
             return
 
         skipped = sum(1 for r in results if r["verdict"] == "skip")
-        dovi_n = sum(1 for r in results if r["verdict"] == "dovi")
         trialed = sum(1 for r in results if r.get("trial") and r["trial"].get("ok"))
 
         # 记下哪些文件是 VFR，压缩时对它们保留原始时间戳
@@ -3103,8 +3094,13 @@ class MainWindow(QMainWindow):
 
         self.file_list.clear()
         self._add_files_to_list(chosen)
-        # 列表已被筛选结果替换，不在新列表里的轨道配置一并清掉
         chosen_keys = {norm_key(path) for path in chosen}
+        # 没勾选的杜比视界文件（默认不勾，用户手动勾上的照常压缩）
+        dovi_n = sum(
+            1 for r in results
+            if r["verdict"] == "dovi" and norm_key(r["path"]) not in chosen_keys
+        )
+        # 列表已被筛选结果替换，不在新列表里的轨道配置一并清掉
         for key in list(self._track_plans):
             if key not in chosen_keys:
                 self._track_plans.pop(key, None)
@@ -3144,7 +3140,7 @@ class MainWindow(QMainWindow):
             if r["ok"]:
                 tag = "  [VFR]" if r.get("vfr") else ""
                 if r["verdict"] == "dovi":
-                    tag += "  [{} → 跳过]".format(dovi_label(r.get("hdr") or {}))
+                    tag += "  [{} → 默认不勾选]".format(dovi_label(r.get("hdr") or {}))
                 elif (r.get("hdr") or {}).get("hdr"):
                     tag += "  [{}]".format(r["hdr"].get("label", "HDR"))
                 if r.get("audio_bad"):
@@ -3160,7 +3156,7 @@ class MainWindow(QMainWindow):
         for title, group in (
             ("✅ 可压", ok), ("⚠️ 边缘", review),
             ("🔬 待试压（VFR，bpp 仅供参考）", vfr),
-            ("🚫 杜比视界（重编码会丢失杜比效果，已跳过）", dovi),
+            ("🚫 杜比视界（重编码会丢失杜比效果，默认不勾选）", dovi),
             ("⏭ 跳过", skip), ("❌ 失败", error),
         ):
             if not group:

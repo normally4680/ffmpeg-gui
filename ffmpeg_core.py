@@ -319,8 +319,10 @@ def _opt_int(value):
 def parse_dovi(stream):
     """从 ffprobe 的视频流字典里识别 Dolby Vision
 
-    MP4 / MOV 的 DOVI 配置在流级 side_data_list（dvcC / dvvC 盒）；老容器会
-    用 dvhe / dvh1 之类的 codec tag 标记。两者任一命中即视为含杜比效果。
+    能命中的 side_data 有三类：
+    - 流级 "DOVI configuration record"（MP4/MOV 的 dvcC / dvvC 盒），字段最全
+    - 帧级 "Dolby Vision RPU Data" / "Dolby Vision Metadata"（解码帧才带）
+    老容器还会用 dvhe / dvh1 之类的 codec tag 标记。任一命中即视为含杜比效果。
     """
     info = {
         "detected": False,
@@ -332,16 +334,20 @@ def parse_dovi(stream):
     }
     stream = stream or {}
     for side in stream.get("side_data_list") or []:
-        kind = str(side.get("side_data_type") or "")
-        if "dovi" not in kind.lower():
+        kind = str(side.get("side_data_type") or "").lower()
+        if "dovi" not in kind and "dolby vision" not in kind:
             continue
         info["detected"] = True
-        info["profile"] = _opt_int(side.get("dv_profile"))
-        info["level"] = _opt_int(side.get("dv_level"))
-        info["rpu"] = bool(_side_num(side.get("rpu_present_flag")))
-        info["el"] = bool(_side_num(side.get("el_present_flag")))
-        info["compat"] = _opt_int(side.get("dv_bl_signal_compatibility_id"))
-        break
+        if info["profile"] is None:
+            info["profile"] = _opt_int(side.get("dv_profile"))
+        if info["level"] is None:
+            info["level"] = _opt_int(side.get("dv_level"))
+        if info["compat"] is None:
+            info["compat"] = _opt_int(side.get("dv_bl_signal_compatibility_id"))
+        if _side_num(side.get("rpu_present_flag")) or "rpu" in kind:
+            info["rpu"] = True
+        if _side_num(side.get("el_present_flag")):
+            info["el"] = True
     tag = str(stream.get("codec_tag_string") or "").strip().lower()
     if tag in DOVI_CODEC_TAGS:
         info["detected"] = True
@@ -524,12 +530,18 @@ def inspect_streams(ffprobe_path, path, data):
             result["width"] = int(stream.get("width") or 0)
             result["height"] = int(stream.get("height") or 0)
             info = parse_hdr(stream)
-            # 判定是 HDR 却没有静态元数据：大概率是 MP4，去首帧 SEI 里补
-            if info["hdr"] and not info["master_display"]:
+            # 判定是 HDR 却没有静态元数据：大概率是 MP4，去首帧 SEI 里补。
+            # 流级没检出杜比视界时也补读一次：有的文件流级只有 DOVI 配置，
+            # 真正的 RPU 标记只在帧级（"Dolby Vision RPU Data"）。
+            if info["hdr"] and (not info["master_display"] or not is_dovi(info)):
                 extra = _probe_frame_side_data(ffprobe_path, path)
                 if extra:
                     merged = dict(stream)
-                    merged["side_data_list"] = extra
+                    # 必须拼接而不是替换：流级 side_data 里还有 DOVI configuration
+                    # record 等关键信息，直接覆盖会把已检出的杜比视界冲掉
+                    merged["side_data_list"] = (
+                        list(stream.get("side_data_list") or []) + list(extra)
+                    )
                     info = parse_hdr(merged)
             result["hdr"] = info
     return result

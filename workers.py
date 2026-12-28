@@ -1738,7 +1738,7 @@ class SmartScanDialog(QDialog):
             "跳过阈值按编码器折算：H.264 < {:.3f}、HEVC < {:.3f}、AV1 < {:.3f}；"
             "边缘区为阈值至 {:.3f}（H.264）。\n"
             "VFR（可变帧率）视频的 bpp 参考性较差，会标为「待试压」；勾选后点「试压」可实测压缩比。\n"
-            "杜比视界（Dolby Vision）视频重编码会丢失杜比效果，统一标为「杜比视界」并跳过。\n"
+            "杜比视界（Dolby Vision）视频重编码会丢失杜比效果，默认不勾选；确认要照常压缩可手动勾选。\n"
             "在任意文件行上点右键，可直接打开该文件或定位到它所在的文件夹。".format(
                 SMART_BPP_SKIP, SMART_BPP_SKIP * 1.10,
                 SMART_BPP_SKIP * 1.15, SMART_BPP_REVIEW,
@@ -1840,8 +1840,8 @@ class SmartScanDialog(QDialog):
         # Qt 会把同行文本按单行截断（路径显示不全），改用控件可以两者兼得
         check = QCheckBox()
         check.setChecked(bool(r["ok"]) and r["verdict"] == "ok")
-        # 杜比视界会被直接跳过，不允许手动勾选
-        check.setEnabled(bool(r["ok"]) and r["verdict"] != "dovi")
+        # 杜比视界默认不勾选（verdict 不是 ok），但不禁止用户手动勾选
+        check.setEnabled(bool(r["ok"]))
         check.stateChanged.connect(self._update_count)
         holder = QWidget()
         holder_layout = QHBoxLayout(holder)
@@ -1871,7 +1871,7 @@ class SmartScanDialog(QDialog):
             elif r["verdict"] == "vfr":
                 note = "VFR 帧率不稳，bpp 仅供参考"
             elif r["verdict"] == "dovi":
-                note = "{}，重编码会丢失杜比效果，已跳过".format(
+                note = "{}，重编码会丢失杜比效果（默认不勾选，可手动勾选）".format(
                     dovi_label(r.get("hdr") or {})
                 )
             elif r["verdict"] == "skip":
@@ -1963,8 +1963,8 @@ class SmartScanDialog(QDialog):
 
     @staticmethod
     def _selectable(r):
-        """可勾选 / 可试压的行：检测成功、且不是被强制跳过的杜比视界"""
-        return bool(r.get("ok")) and r.get("verdict") != "dovi"
+        """可勾选 / 可试压的行：检测成功即可（杜比视界默认不勾，但允许手动勾选）"""
+        return bool(r.get("ok"))
 
     def _set_all(self, checked):
         """只处理当前筛选下可见的行，隐藏的不动"""
